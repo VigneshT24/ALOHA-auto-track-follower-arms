@@ -8,7 +8,7 @@ The detector estimates an object's position, maps it into the selected arm's bas
 
 **Work in progress. This is a development snapshot, not a finished robot application.**
 
-- **Left follower:** tracking operated in earlier testing. Current testing is blocked by a shoulder reference/calibration issue on our hardware. The folded physical pose reports shoulder encoder positions outside the configured joint range, so the planner refuses to execute. The software is intended to be reusable on a correctly configured ALOHA arm, but that has not yet been verified on another robot.
+- **Left follower:** the shoulder was repaired on 2026-11-24 (shadow motor ID 3 `Secondary_ID` restored to 2, both shoulder horns refit). In the last hardware run 3 of 4 moves completed; the 4th failed because the shoulder stayed 0.046 rad from its goal (tolerance 0.035 rad). The cause is open, and return to rest is not confirmed.
 - **Right follower:** movement and repeated-target following have worked in testing, but accuracy has drifted across successive target moves. Return-to-rest has also failed, including an earlier path that lowered the end effector toward the table. The latest code adds an upward/inward retreat and clearance checks; extended hardware validation is still pending.
 - **Detector shutdown:** Ctrl+C is intended to request rest before the detector exits. Earlier testing found that this worked during motion but could fail after the arm settled. Both cases still need a complete hardware retest with the current code.
 
@@ -49,6 +49,13 @@ The development system uses Ubuntu 22.04, ROS 2 Humble and system Python 3.10. R
 `requirements-yolo.txt` covers inference dependencies only. It does not install ROS, MoveIt, the camera driver or Interbotix software, and it is not a pinned environment lockfile.
 
 Use a Python 3.10 environment that can import the system ROS packages. An unrelated Conda environment can put a different Python interpreter ahead of ROS and prevent the planner from starting. Our commands use `/usr/bin/colcon` and explicitly select `/usr/bin/python3` for CMake packages.
+
+ROS Humble's `cv_bridge` and `moveit_py` need NumPy 1.x. With NumPy 2 the detector fails with `_ARRAY_API not found` and the planner exits with code -11 on its first target. If NumPy 2 is installed, keep a separate copy and put it first in every ROS terminal:
+
+```bash
+/usr/bin/python3 -m pip install --target "$HOME/.local/aloha-np1" --no-deps numpy==1.26.4 opencv-python==4.10.0.84
+export PYTHONPATH="$HOME/.local/aloha-np1:$PYTHONPATH"   # after sourcing ROS
+```
 
 A clean-machine installation from this snapshot has **not** been validated yet. Install the platform dependencies before building; copying this repository alone is not a complete system installation.
 
@@ -204,7 +211,7 @@ ros2 launch aloha_tracking_perception truck_target_right.launch.py \
 
 ### Left follower: preview
 
-The current left shoulder reference issue must be resolved before hardware execution. These are the equivalent launch commands for a correctly configured left arm.
+See the left follower entry under Project status for the open shoulder convergence issue before executing on hardware.
 
 **Terminal 1 — left arm and overhead camera**
 
@@ -308,7 +315,8 @@ The original development workspace reported 125 passing package tests and two sk
 
 ## Remaining work
 
-- Establish the correct left shoulder reference and retest on healthy hardware.
+- Find why the left shoulder can settle outside the final tolerance, then retest the full sequence.
+- Check the right shoulder horn placement: its last rest reading (ID 2 = 2732) does not match the earlier 823.
 - Resolve and measure right-arm target error across repeated moves.
 - Verify the rest path and detector shutdown both during motion and after settling.
 - Validate fresh installation, dependency versions and the existing-underlay option.
