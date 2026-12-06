@@ -1,6 +1,7 @@
 """Exercise automatic candidate selection independently of live ROS/hardware."""
 from contextlib import nullcontext
 import math
+import numpy as np
 import threading
 from types import SimpleNamespace as S
 from unittest.mock import Mock, patch
@@ -21,6 +22,9 @@ class Model:
         return list(q)
     def valid_start_connection(self, points, tolerance):
         return all(self.in_bounds(q) for q in points)
+    def transforms(self, positions):
+        tip = np.eye(4); tip[2, 3] = 0.35
+        return {'follower_right/base_link': np.eye(4), 'follower_right/gripper_link': tip}, {}
     def gravity_loads(self, positions, tip, payload):
         return [0., 0.]
 
@@ -43,7 +47,7 @@ def selector():
     n.arm, n.tip = 'right', 'follower_right/gripper_link'
     n.prefix = 'follower_right'
     n.options = dict(planning_budget=10., start_bounds_tolerance=.05, plans_per_orientation=2,
-        planning_time_per_candidate=.75, ik_timeout=.08, waypoint_step=.04, payload_mass_kg=0.)
+        ik_position_tolerance=.003, final_position_tolerance=.015, planning_time_per_candidate=.75, ik_timeout=.08, waypoint_step=.04, payload_mass_kg=0.)
     n.urdf, n.weights = Model(), ScoreWeights(shoulder_load=0., elbow_load=0.)
     n.node, n.aloha_moveit, n.report_pub = Mock(), Mock(), Mock()
     n.stop_event, n.last_goal, n.goal_stamp = threading.Event(), None, [100, 0]
@@ -110,7 +114,7 @@ def test_tracking_ik_always_uses_fixed_base_height_without_mutating_input(incomi
         return state
     n.make_state=make
     n.select_path(msg,dict.fromkeys(JOINTS,0.))
-    assert captured and all(z==.300 for z in captured)
+    assert captured and all(z==.350 for z in captured)
     assert msg.pose.position.z==incoming_z
     import json
-    assert json.loads(n.report_pub.publish.call_args.args[0].data)['target_xyz'][2]==.300
+    assert json.loads(n.report_pub.publish.call_args.args[0].data)['target_xyz'][2]==.350

@@ -384,3 +384,58 @@ Tracking target height stays fixed at Z=0.300 m. Rest intentionally changes Z.
 These are modeled clearances; mounting/calibration, unmodeled obstacles and motor
 behavior still require physical verification. No software test guarantees a
 collision-free physical move on an unvalidated robot setup.
+
+
+## Tracking accuracy checks (December 2026)
+
+Tracking now validates IK position residuals (default 3 mm) and requires both
+joint convergence and a model-based Cartesian endpoint error of at most 15 mm.
+The Cartesian point is `follower_<side>/gripper_link`, expressed in that arm's
+base frame. `ENDPOINT_ACCURACY` logs record the target, achieved FK position and
+error. These checks do not measure real fingertip accuracy or fix an incorrect
+camera transform, joint reference, or tool model. A failure to converge is
+reported rather than silently treating the relaxed joint tolerance as arrival;
+no automatic joint-offset compensation is applied. Rest uses its separate
+clearance and arrival logic.
+
+The target router rejects EMA samples whose XY differs from their accompanying
+raw detection by more than 5 mm. It waits for a later converged sample instead
+of targeting a location left behind by smoothing. The default movement deadband
+is now 1 cm. Following still finishes the current trajectory before considering
+the latest target; it is not continuous visual servoing.
+
+
+Revision 12 distinguishes a bounded stationary arrival miss from a hardware
+fault. After settling, a tracking miss no larger than 0.045 rad per joint (and
+no larger than the configured stall threshold) can receive two correction
+attempts. Each adds half the measured joint error to the previous command,
+with cumulative bias limited to 0.03 rad from the original target, commanded
+slew limited to 0.02 rad/s, and an overall correction timeout of 8 seconds
+inside the execution timeout. Corrections require fresh feedback, motor health,
+URDF and stored motor bounds, the existing soft tracking envelope, and dense
+collision checks. They stop on worsening accuracy or lack of measurable
+progress. They do not run during rest. `endpoint_correction:=false` disables
+these extra commands without disabling arrival validation.
+
+Arrival is always checked against the original target, including the unchanged
+15 mm model-based Cartesian tolerance. Joint tolerance is rounded to the nearest
+encoder count: 0.035 rad is 23 counts. A small stable miss that cannot be corrected
+is `TARGET_NOT_REACHED` / rejected, never success. A changed target or the existing
+checked rest procedure may then be attempted. Larger or unstable convergence
+errors, true stalls, persistent feedback loss and motor faults remain latched;
+rest does not override those faults. No PID, torque limit or homing settings are
+changed.
+
+The shared ALOHA motor configuration sets `read_failure_behavior: 1`, using the
+SDK's existing NaN-on-read-failure mode. Invalid samples cannot reuse preceding
+feedback. During execution, commands pause for at most 0.5 seconds while waiting
+for valid feedback; persistent loss fails execution. Recovery never jumps the
+path clock ahead. A valid sample must be no more than 0.1 seconds old. This
+protects feedback handling; it does not repair a failing power/data connection.
+Rebuild `interbotix_xsarm_control` as well as the planner and perception package,
+and restart bringup to load the updated motor configuration.
+
+Status includes planning, tracking, settling, correcting and feedback-wait stages
+and the rejection/failure reason. Failure readbacks include all primary joints
+and both shoulder/elbow shadows. These changes are covered by offline simulated
+plant tests; physical accuracy and recovery still require hardware validation.

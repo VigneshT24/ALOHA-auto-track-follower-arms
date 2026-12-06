@@ -44,7 +44,7 @@ def test_new_position_after_rejection_is_submitted_and_waits_for_its_ack():
     node.publisher.publish.assert_called_once()
     point = node.publisher.publish.call_args.args[0]
     assert point.pose.position.x == .5
-    assert point.pose.position.z == .3
+    assert point.pose.position.z == .35
     assert not node.failed
     TargetOnce.publish_next(node)
     node.publisher.publish.assert_called_once()
@@ -105,3 +105,22 @@ def test_missing_completion_still_times_out():
     node.pending_since = time.monotonic()-301.
     TargetOnce.publish_next(node)
     assert node.failed
+
+
+def test_recovery_reason_is_shown_without_latching_failure():
+    node = tracker()
+    node.planner_status['message'] = 'Bounded stationary arrival miss'
+    TargetOnce.publish_next(node)
+    assert not node.failed
+    assert any('Bounded stationary arrival miss' in c.args[0]
+               for c in node.get_logger.return_value.warning.call_args_list)
+
+
+def test_correction_stage_is_reported_while_waiting():
+    node = tracker()
+    node.planner_status.update(state='moving',stage='correcting')
+    TargetOnce.publish_next(node)
+    assert not node.failed
+    assert any('correcting' in c.args[0]
+               for c in node.get_logger.return_value.info.call_args_list)
+    node.publisher.publish.assert_not_called()

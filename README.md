@@ -134,19 +134,19 @@ All target coordinates are in metres. Detection is converted into the **left arm
 # Left follower
 x_target = x_left_base
 y_target = y_left_base
-z_target = 0.300
+z_target = 0.350
 
 # Right follower: lab approximation for facing, aligned bases
 x_target = 0.9652 - x_left_base
 y_target = -y_left_base
-z_target = 0.300
+z_target = 0.350
 ```
 
 The right mapping assumes equal base heights, 180-degree relative yaw and separation along left-base X. Measure and replace this approximation for another robot. The table-centred workspace output is for visualization; it is not the arm target input.
 
-`Z = 0.300 m` is an **absolute height in the arm base frame**, not a 30 cm offset above the detected object. Detected Z does not change the requested target height. Camera depth still contributes to estimating the object's base-frame position. The shared planner also enforces the fixed target Z.
+`Z = 0.350 m` is an **absolute height in the arm base frame**, not a 35 cm offset above the detected object. Detected Z does not change the requested target height. Camera depth still contributes to estimating the object's base-frame position. The shared planner also enforces the fixed target Z.
 
-The router accepts a fresh, single valid car/truck/train detection. It waits for the current plan to finish, then submits the latest target if it has moved at least 2 cm in XY. This is sequential object following, not continuous visual servoing or immediate replanning while the arm moves. Ambiguous or missing detections can prevent another target from being sent.
+The router accepts a fresh, single valid cup/wine glass detection. It waits for the current plan to finish, then submits the latest target if it has moved at least 1 cm in XY. This is sequential object following, not continuous visual servoing or immediate replanning while the arm moves. Ambiguous or missing detections can prevent another target from being sent.
 
 Only run one arm's detector/converter stack at a time with these commands. The two launches share perception node names and topics. Simultaneous dual-arm tracking has not been configured or validated.
 
@@ -259,6 +259,8 @@ Current shared defaults in `path_scoring.yaml` are:
 | Tracking pause error | 0.06 rad |
 | Tracking hard error limit | 0.08 rad |
 | Final waypoint tolerance | 0.035 rad, about 2 degrees |
+| Final Cartesian position tolerance | 0.015 m at gripper_link (model-based) |
+| IK position residual limit | 0.003 m |
 | Final convergence timeout | 20 s |
 | Execution timeout | 240 s |
 
@@ -316,3 +318,86 @@ Robotics & Explainable AI Lab
 * Anthony Martinez
 * Nathan Chen
 * Kamren James
+
+## Tracking accuracy checks (December 2026)
+
+Tracking now validates IK position residuals (default 3 mm) and requires both
+joint convergence and a model-based Cartesian endpoint error of at most 15 mm.
+The Cartesian point is `follower_<side>/gripper_link`, expressed in that arm's
+base frame. `ENDPOINT_ACCURACY` logs record the target, achieved FK position and
+error. These checks do not measure real fingertip accuracy or fix an incorrect
+camera transform, joint reference, or tool model. A failure to converge is
+reported rather than silently treating the relaxed joint tolerance as arrival;
+no automatic joint-offset compensation is applied. Rest uses its separate
+clearance and arrival logic.
+
+The target router rejects EMA samples whose XY differs from their accompanying
+raw detection by more than 5 mm. It waits for a later converged sample instead
+of targeting a location left behind by smoothing. The default movement deadband
+is now 1 cm. Following still finishes the current trajectory before considering
+the latest target; it is not continuous visual servoing.
+
+
+## Current object selection and camera-only viewer
+
+The current target classes are `cup` and `wine glass`, shared by inference and
+target routing in `src/aloha_tracking_perception/aloha_tracking_perception/object_targets.py`.
+YOLO's pretrained label for a drinking glass is `wine glass`; arbitrary transparent
+glasses are not guaranteed to be recognized. The historical `truck_target_*.launch.py`
+filenames are retained, but these launches currently target cups and wine glasses.
+The target height remains fixed at 0.350 m in the arm base frame; object height
+is not used as an automatic clearance offset.
+
+With the camera and detector already running, open the annotated detector image:
+
+```bash
+ros2 run aloha_tracking_perception tracking_viewer
+```
+
+For detection without arm target publication, run the detector alone instead of
+one of the target launches:
+
+```bash
+ros2 run aloha_tracking_perception detector --ros-args \
+  -p model:="$HOME/ALOHA-auto-track-follower-arms/models/yolov8m.pt"
+```
+
+The viewer subscribes to `/aloha/perception/debug_image`. Close it with Q or
+Ctrl+C. It does not command motors or request return to rest. A camera stream is
+still required; do not launch a second detector/camera if one is already running.
+
+
+Revision 12 distinguishes a bounded stationary arrival miss from a hardware
+fault. After settling, a tracking miss no larger than 0.045 rad per joint (and
+no larger than the configured stall threshold) can receive two correction
+attempts. Each adds half the measured joint error to the previous command,
+with cumulative bias limited to 0.03 rad from the original target, commanded
+slew limited to 0.02 rad/s, and an overall correction timeout of 8 seconds
+inside the execution timeout. Corrections require fresh feedback, motor health,
+URDF and stored motor bounds, the existing soft tracking envelope, and dense
+collision checks. They stop on worsening accuracy or lack of measurable
+progress. They do not run during rest. `endpoint_correction:=false` disables
+these extra commands without disabling arrival validation.
+
+Arrival is always checked against the original target, including the unchanged
+15 mm model-based Cartesian tolerance. Joint tolerance is rounded to the nearest
+encoder count: 0.035 rad is 23 counts. A small stable miss that cannot be corrected
+is `TARGET_NOT_REACHED` / rejected, never success. A changed target or the existing
+checked rest procedure may then be attempted. Larger or unstable convergence
+errors, true stalls, persistent feedback loss and motor faults remain latched;
+rest does not override those faults. No PID, torque limit or homing settings are
+changed.
+
+The shared ALOHA motor configuration sets `read_failure_behavior: 1`, using the
+SDK's existing NaN-on-read-failure mode. Invalid samples cannot reuse preceding
+feedback. During execution, commands pause for at most 0.5 seconds while waiting
+for valid feedback; persistent loss fails execution. Recovery never jumps the
+path clock ahead. A valid sample must be no more than 0.1 seconds old. This
+protects feedback handling; it does not repair a failing power/data connection.
+Rebuild `interbotix_xsarm_control` as well as the planner and perception package,
+and restart bringup to load the updated motor configuration.
+
+Status includes planning, tracking, settling, correcting and feedback-wait stages
+and the rejection/failure reason. Failure readbacks include all primary joints
+and both shoulder/elbow shadows. These changes are covered by offline simulated
+plant tests; physical accuracy and recovery still require hardware validation.

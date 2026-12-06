@@ -21,6 +21,8 @@ from moveit_msgs.msg import CollisionObject, DisplayTrajectory, RobotTrajectory
 from shape_msgs.msg import SolidPrimitive
 from trajectory_msgs.msg import JointTrajectoryPoint
 
+from .arrival import ENCODER_STEP, joint_errors, within_joint_tolerance, correction_goal, slew
+from .endpoint_accuracy import position_error
 from .tracking import JointPath, StallMonitor
 from .actuator_units import SUPPORTED_MODELS, quantized_target, count_to_radians
 from .scoring import JOINTS, UrdfModel, ScoreWeights, expand_path, score_path
@@ -29,7 +31,7 @@ from .rest_clearance import RestClearance
 
 
 class TargetRejected(ValueError):
-    """No command sent: a changed target can be attempted without restarting."""
+    """Target rejected without claiming arrival; a changed target may be attempted."""
 
 
 class RestRequested(ValueError):
@@ -44,7 +46,8 @@ class AlohaGraspPlanner:
         self.node = rclpy.create_node(f'{arm}_grasp_subscriber',
             cli_args=['--ros-args', '-r', f'__node:={arm}_grasp_subscriber'])
         defaults = dict(execute_motion=False, compare_orientations=False,
-            planning_budget=12.,
+            endpoint_correction=True, feedback_recovery_timeout=.5,
+            planning_budget=12., ik_position_tolerance=.003, final_position_tolerance=.015,
             ik_timeout=.08, plans_per_orientation=2, waypoint_step=.04,
             waypoint_tolerance=.035, waypoint_timeout=20., execution_timeout=240., start_bounds_tolerance=.05,
             nominal_preview_speed=.08, payload_mass_kg=0., diagnostic_period=1.,
@@ -61,7 +64,9 @@ class AlohaGraspPlanner:
         self.execute_motion = self.options['execute_motion']
         if self.options['compare_orientations'] and self.execute_motion:
             raise ValueError('compare_orientations is preview-only; use its default false for automatic execution')
-        for name in ('planning_budget', 'ik_timeout',
+        if not 0 < self.options['feedback_recovery_timeout'] <= .5:
+            raise ValueError('feedback_recovery_timeout must be positive and <= .5 s')
+        for name in ('planning_budget', 'ik_position_tolerance', 'final_position_tolerance', 'ik_timeout',
                      'waypoint_step', 'waypoint_tolerance', 'waypoint_timeout',
                      'execution_timeout', 'nominal_preview_speed', 'start_bounds_tolerance', 'diagnostic_period', 'tracking_speed', 'tracking_period',
                      'tracking_pause_error', 'tracking_error_limit', 'stall_timeout',
@@ -85,6 +90,8 @@ class AlohaGraspPlanner:
         if self.options['stall_error_threshold'] >= (self.options['tracking_pause_error'] -
                 self.options['tracking_speed']*self.options['tracking_period'] - .0016):
             raise ValueError('Stall threshold must leave one command step plus encoder resolution below soft pause')
+        if not self.options['ik_position_tolerance'] <= self.options['final_position_tolerance'] <= .03:
+            raise ValueError('Require IK position tolerance <= final position tolerance <= .03 m')
         weights = self.options['score_joint_weights']
         factors = [self.options[name] for name in ('score_excursion_weight', 'score_margin_weight',
                    'score_shoulder_gravity_weight', 'score_elbow_gravity_weight', 'payload_mass_kg')]
@@ -105,8 +112,11 @@ class AlohaGraspPlanner:
         self.feedback, self.worker = None, None
         self.feedback_stats = dict(received=0, accepted=0, rejected=0, last_rejection=None, last_received=None)
         self.execution_context = {}
+        self.status_message = ''
+        self.feedback_invalid = False
         self.is_executing, self.follow_state, self.goal_stamp = False, 'ready', None
         self.last_goal = None
+        self.endpoint_target = None
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.traj_pub = self.node.create_publisher(DisplayTrajectory,
@@ -141,7 +151,7 @@ class AlohaGraspPlanner:
         with self.scene_monitor.read_write() as scene:
             scene.apply_collision_object(ground)
         self.node.get_logger().info(f'Grasp Planner Ready. {target_topic}; execute_motion={self.execute_motion}. '
-            f'Automatic A-D/multiple-seed path scoring enabled; executor_revision=11; execution_mode=timed_bounded; tracking_speed={self.options["tracking_speed"]}rad/s; waypoint_tolerance={self.options["waypoint_tolerance"]}rad. Detector Ctrl+C can request priority rest; planner shutdown sends no motion.')
+            f'Automatic A-D/multiple-seed path scoring enabled; executor_revision=12; execution_mode=timed_bounded; tracking_speed={self.options["tracking_speed"]}rad/s; waypoint_tolerance={self.options["waypoint_tolerance"]}rad. Detector Ctrl+C can request priority rest; planner shutdown sends no motion.')
 
     def joint_callback(self, msg):
         received = time.monotonic()
@@ -165,9 +175,11 @@ class AlohaGraspPlanner:
             if reason is not None:
                 self.feedback_stats['rejected'] += 1
                 self.feedback_stats['last_rejection'] = reason
+                self.feedback_invalid = True
                 return
             self.feedback_stats['accepted'] += 1
             self.feedback = (positions, stamp, received)
+            self.feedback_invalid = False
 
     def feedback_diagnostics(self):
         if not hasattr(self, 'feedback_lock'):
@@ -191,15 +203,31 @@ class AlohaGraspPlanner:
         self.node.get_logger().info('EXEC_DIAG '+json.dumps(record))
 
     def measured_joints(self):
-        with self.feedback_lock:
-            feedback = self.feedback
-        if feedback is None:
-            raise ValueError(f'No valid {self.arm} joint feedback; diagnostics={self.feedback_diagnostics()}')
-        positions, stamp, received = feedback
-        age = self.node.get_clock().now().nanoseconds/1e9-stamp
-        if time.monotonic()-received > .5 or not -.1 <= age <= .5:
-            raise ValueError(f'{self.arm} joint feedback stale; diagnostics={self.feedback_diagnostics()}')
-        return dict(positions)
+        wait_start = time.monotonic()
+        paused = False
+        while True:
+            with self.feedback_lock:
+                feedback = self.feedback
+                invalid = getattr(self, 'feedback_invalid', False)
+            now = time.monotonic()
+            if feedback is not None:
+                positions, stamp, received = feedback
+                age = self.node.get_clock().now().nanoseconds/1e9-stamp
+                valid = not invalid and now-received <= .1 and -.1 <= age <= .1
+                if valid:
+                    if paused:
+                        self.execution_log('FEEDBACK_RESUMED', wait_s=now-wait_start)
+                    return dict(positions)
+            if not getattr(self, 'is_executing', False) or now-wait_start >= self.options.get('feedback_recovery_timeout', .5):
+                raise ValueError(f'{self.arm} joint feedback invalid/stale; diagnostics={self.feedback_diagnostics()}')
+            self.guard_priority()
+            if self.stop_event.is_set() or not rclpy.ok():
+                raise ValueError('Execution stopped while waiting for valid feedback')
+            if not paused:
+                self.execution_context = dict(getattr(self, 'execution_context', {}), stage='feedback_wait')
+                self.execution_log('FEEDBACK_PAUSED', reason='No commands until valid feedback recovers')
+                paused = True
+            time.sleep(.01)
 
     def measured_positions(self):
         positions = self.measured_joints()
@@ -209,6 +237,8 @@ class AlohaGraspPlanner:
         self.status_pub.publish(String(data=json.dumps(dict(
             state='moving' if self.is_executing else self.follow_state, goal_stamp=self.goal_stamp,
             execute_motion=self.execute_motion,
+            stage=getattr(self, 'execution_context', {}).get('stage', 'idle') if self.is_executing else self.follow_state,
+            message=getattr(self, 'status_message', ''),
             rest_state=self.rest_state, rest_id=self.rest_id, rest_message=self.rest_message))))
 
     def guard_priority(self):
@@ -372,6 +402,7 @@ class AlohaGraspPlanner:
         except Exception as exc:
             self.rest_state, self.rest_message = 'failed', str(exc)
             self.follow_state = 'failed'
+            self.status_message = str(exc)
             self.node.get_logger().error('RETURN TO REST FAILED: '+str(exc))
         finally:
             self.returning_rest, self.is_executing = False, False
@@ -396,6 +427,8 @@ class AlohaGraspPlanner:
         with self.execution_lock:
             if self.is_executing or self.rest_requested.is_set():
                 return
+            self.status_message = ''
+            self.execution_context = {'stage': 'planning'}
             self.is_executing, self.follow_state = True, 'moving'
             self.goal_stamp = [msg.header.stamp.sec, msg.header.stamp.nanosec]
             self.worker = threading.Thread(target=self.execute_sequence, args=(copy.deepcopy(msg),), daemon=True)
@@ -431,9 +464,10 @@ class AlohaGraspPlanner:
 
     def select_path(self, msg, positions):
         msg = copy.deepcopy(msg)
-        if abs(msg.pose.position.z-.300) > 1e-6:
-            self.node.get_logger().warning(f'Ignoring incoming target Z={msg.pose.position.z:.3f}; tracking Z is fixed at 0.300 m in {self.prefix}/base_link')
-        msg.pose.position.z = .300
+        if abs(msg.pose.position.z-.350) > 1e-6:
+            self.node.get_logger().warning(f'Ignoring incoming target Z={msg.pose.position.z:.3f}; tracking Z is fixed at 0.350 m in {self.prefix}/base_link')
+        msg.pose.position.z = .350
+        self.endpoint_target = [msg.pose.position.x, msg.pose.position.y, msg.pose.position.z]
         measured = [positions[name] for name in JOINTS]
         bounded = self.urdf.bounded_start(measured, self.options['start_bounds_tolerance'])
         if bounded != measured:
@@ -472,6 +506,11 @@ class AlohaGraspPlanner:
                 if not state.set_from_ik('interbotix_arm', pose, self.tip, timeout=self.options['ik_timeout']):
                     continue
                 goal = list(state.get_joint_group_positions('interbotix_arm'))
+                endpoint = position_error(self.urdf, dict(positions, **dict(zip(JOINTS, goal))),
+                    self.tip, f'{self.prefix}/base_link', self.endpoint_target)
+                if endpoint['error_m'] > self.options['ik_position_tolerance']:
+                    self.execution_log('IK_ENDPOINT_REJECTED', **endpoint)
+                    continue
                 if not self.urdf.in_bounds(goal) or any(max(abs(a-b) for a, b in zip(goal, old)) < .01 for old in solutions):
                     continue
                 solutions.append(goal)
@@ -595,6 +634,18 @@ class AlohaGraspPlanner:
         for register in ('Goal_Position', 'Present_Position', 'Present_Current'):
             snapshot[register] = self.read_register('group', 'arm', register, 6)
         snapshot['measured_rad'] = self.measured_positions()
+        snapshot['joint_error_rad'] = joint_errors(snapshot['measured_rad'], actuator_goal)
+        snapshot['joint_error_deg'] = [math.degrees(e) for e in snapshot['joint_error_rad']]
+        if stage in ('tracking_stall', 'tracking_error', 'final_goal_timeout', 'correction_finished'):
+            snapshot['shadows'] = {}
+            for shadow in ('shoulder_shadow', 'elbow_shadow'):
+                values = {}
+                for register in ('Hardware_Error_Status', 'Torque_Enable', 'Goal_Position', 'Present_Position', 'Present_Current'):
+                    try:
+                        values[register] = self.read_register('single', shadow, register, 1)[0]
+                    except Exception as exc:
+                        values[register] = {'unavailable': str(exc)}
+                snapshot['shadows'][shadow] = values
         self.node.get_logger().info('COMMAND_READBACK '+json.dumps(snapshot))
         return snapshot
 
@@ -608,6 +659,99 @@ class AlohaGraspPlanner:
             remaining.pop(0)
         return JointPath([list(current), *remaining], self.options['tracking_speed'],
                          self.options['tracking_period'])
+
+    def endpoint_check(self):
+        # Rest has its own geometric acceptance; never reuse a tracking target for rest.
+        if getattr(self, 'returning_rest', False) or getattr(self, 'endpoint_target', None) is None:
+            return True
+        report = position_error(self.urdf, self.measured_joints(), self.tip,
+            f'{self.prefix}/base_link', self.endpoint_target)
+        report.update(frame=f'{self.prefix}/base_link', tip=self.tip,
+                      tolerance_m=self.options['final_position_tolerance'])
+        self.execution_log('ENDPOINT_ACCURACY', **report)
+        return report['error_m'] <= self.options['final_position_tolerance']
+
+    def correct_endpoint(self, nominal, previous, execution_deadline):
+        """Two bounded bias attempts, never an unbounded integral controller.
+
+        Targets stay within 0.03 rad of nominal, slew <=0.02 rad/s, and
+        measured-to-command error stays <= the existing soft tracking bound.
+        """
+        if getattr(self, 'returning_rest', False):
+            return False
+        _, desired = quantized_target(nominal)
+        current = self.measured_positions()
+        baseline_errors = [abs(e) for e in joint_errors(current, desired)]
+        baseline_cart = self.endpoint_error()
+        deadline = min(execution_deadline, time.monotonic()+8.)
+        command = list(previous)
+        for attempt in range(2):
+            self.check_motor_health()
+            current = self.measured_positions()
+            goal = correction_goal(nominal, command, current)
+            self.execution_context['stage'] = 'correcting'
+            self.execution_log('ENDPOINT_CORRECTION_START', attempt=attempt+1,
+                original_goal_rad=desired, correction_goal_rad=goal, maximum_bias_rad=.03)
+            if not self.urdf.in_bounds(goal) or not self.check_path(
+                    expand_path([current,goal],.005), self.measured_joints()):
+                self.execution_log('ENDPOINT_CORRECTION_REJECTED', reason='Bounds or collision check')
+                return False
+            before = max(abs(e) for e in joint_errors(current, desired))
+            # Maximum 0.03 rad needs 1.5 s at this slew rate; hold for .5 s.
+            for step in range(21):
+                self.guard_priority()
+                if self.stop_event.is_set() or not rclpy.ok() or time.monotonic() >= deadline:
+                    raise ValueError('Correction stopped or timed out; no further commands')
+                current = self.measured_positions()
+                errors = [abs(e) for e in joint_errors(current,desired)]
+                cart = self.endpoint_error()
+                if any(e > base+.0031 for e,base in zip(errors,baseline_errors)) or (cart is not None and baseline_cart is not None and cart > baseline_cart+.003):
+                    self.execution_log('ENDPOINT_CORRECTION_REJECTED', reason='Measured accuracy worsened')
+                    return False
+                next_command = slew(command, goal)
+                counts, actual = quantized_target(next_command)
+                if (not self.urdf.in_bounds(next_command) or not self.urdf.in_bounds(actual) or
+                        any(not lo <= q <= hi for q,(lo,hi) in zip(counts,self.motor_limits)) or
+                        max(abs(e) for e in joint_errors(current,actual)) > self.options['tracking_pause_error']):
+                    self.execution_log('ENDPOINT_CORRECTION_REJECTED', reason='Motor bounds or soft tracking envelope')
+                    return False
+                if step % 5 == 0:
+                    self.check_motor_health()
+                if not self.check_path(expand_path([current,actual,next_command],.005), self.measured_joints()):
+                    self.execution_log('ENDPOINT_CORRECTION_REJECTED', reason='Updated scene collision')
+                    return False
+                current = self.measured_positions()
+                if max(abs(e) for e in joint_errors(current,actual)) > self.options['tracking_pause_error']:
+                    return False
+                with self.execution_lock:
+                    self.guard_priority()
+                    if self.stop_event.is_set() or time.monotonic() >= deadline:
+                        raise ValueError('Correction stopped/timed out before publish')
+                    self.arm_pub.publish(JointGroupCommand(name='arm',cmd=next_command))
+                command = next_command
+                self.execution_log('CORRECTION_SETPOINT_SENT', attempt=attempt+1,
+                    commanded_rad=command, expected_counts=counts, measured_rad=current,
+                    original_goal_rad=desired)
+                time.sleep(.1)
+            current = self.measured_positions()
+            self.log_command_readback('correction_finished', command)
+            if time.monotonic() >= deadline:
+                raise ValueError('Correction deadline exceeded; no further commands')
+            if within_joint_tolerance(current, desired, self.options['waypoint_tolerance']) and self.endpoint_check():
+                self.check_motor_health()
+                time.sleep(.1)
+                return (within_joint_tolerance(self.measured_positions(),desired,self.options['waypoint_tolerance'])
+                        and self.endpoint_check())
+            if before-max(abs(e) for e in joint_errors(current,desired)) < ENCODER_STEP*.5:
+                self.execution_log('ENDPOINT_CORRECTION_REJECTED', reason='No measurable progress; no further correction')
+                return False
+        return False
+
+    def endpoint_error(self):
+        if getattr(self, 'endpoint_target', None) is None:
+            return None
+        return position_error(self.urdf, self.measured_joints(), self.tip,
+            f'{self.prefix}/base_link', self.endpoint_target)['error_m']
 
     def execute_path(self, points, positions):
         started = time.monotonic()
@@ -647,6 +791,7 @@ class AlohaGraspPlanner:
         next_health, next_log = time.monotonic()+1., 0.
         last_counts, last_goal, last_ideal = None, None, None
         sent_count, paused, final_started, settled = 0, False, None, None
+        arrival_history = []
 
         def readback_failure(stage):
             if last_ideal is not None:
@@ -693,7 +838,7 @@ class AlohaGraspPlanner:
             proposed_time = schedule.advance(path_time,max(0.,tick-previous_tick))
             previous_tick = tick
             proposed, vertex = schedule.sample(proposed_time)
-            self.execution_context.update(stage='tracking', waypoint=vertex,
+            self.execution_context.update(stage='settling' if final_started is not None else 'tracking', waypoint=vertex,
                 total_waypoints=len(schedule.points)-1, commanded_rad=proposed)
             did_pause = False
             if not self.urdf.in_bounds(proposed):
@@ -760,17 +905,19 @@ class AlohaGraspPlanner:
                     raise ValueError('Stalled joints: '+', '.join(JOINTS[i] for i in stalled))
             finished_path = path_time >= schedule.duration-1e-9
             if finished_path:
+                arrival_history.append((time.monotonic(), list(current)))
+                arrival_history = [(t,q) for t,q in arrival_history if time.monotonic()-t <= 1.]
                 if final_started is None:
                     final_started = time.monotonic()
                     self.execution_log('FINAL_SETTLING', tolerance_rad=tolerance)
                 _, final_goal = quantized_target(schedule.points[-1])
-                if max(abs(a-b) for a,b in zip(current,final_goal)) <= tolerance:
+                if within_joint_tolerance(current,final_goal,tolerance) and self.endpoint_check():
                     settled = time.monotonic() if settled is None else settled
                     if time.monotonic()-settled >= .04:
                         self.check_motor_health()
                         current = self.measured_positions()
                         check_rest_clearance(current)
-                        if max(abs(a-b) for a,b in zip(current,final_goal)) > tolerance:
+                        if not within_joint_tolerance(current,final_goal,tolerance) or not self.endpoint_check():
                             settled = None
                             continue
                         self.execution_context['stage'] = 'finished'
@@ -781,7 +928,31 @@ class AlohaGraspPlanner:
                     settled = None
                 if time.monotonic()-final_started >= self.options['waypoint_timeout']:
                     readback_failure('final_goal_timeout')
-                    raise ValueError('Final goal did not converge within tolerance; no further setpoints')
+                    current = self.measured_positions()
+                    stable = (len(arrival_history) >= 3 and
+                        arrival_history[-1][0]-arrival_history[0][0] >= .3 and
+                        all(max(q[i] for _,q in arrival_history)-min(q[i] for _,q in arrival_history) <= .0031
+                            for i in range(6)))
+                    # Recover only a small stationary miss. Rest, larger errors,
+                    # stale feedback and actual stalls keep their fault behavior.
+                    if (not getattr(self, 'returning_rest', False) and stable and
+                            max(abs(e) for e in joint_errors(current,final_goal)) <= min(.045, self.options['stall_error_threshold'])):
+                        self.check_motor_health()
+                        if self.options.get('endpoint_correction', False):
+                            if self.correct_endpoint(schedule.points[-1], last_ideal, deadline):
+                                self.execution_context['stage'] = 'finished'
+                                self.execution_log('EXECUTION_FINISHED', corrected=True,
+                                    measured_rad=self.measured_positions())
+                                return
+                        current = self.measured_positions()
+                        self.check_motor_health()
+                        if max(abs(e) for e in joint_errors(current,final_goal)) > min(.045, self.options['stall_error_threshold']):
+                            raise ValueError('Correction left bounded arrival envelope; no further commands')
+                        self.execution_log('TARGET_NOT_REACHED', measured_rad=current,
+                            final_goal_rad=final_goal, reason='Bounded stationary joint/Cartesian arrival error')
+                        raise TargetRejected('Final target not reached within joint/Cartesian tolerance; bounded correction exhausted or unavailable. '
+                                             'A changed target or checked rest may be attempted')
+                    raise ValueError('Final goal did not converge within joint/Cartesian tolerance; no further setpoints')
             if time.monotonic() >= next_log:
                 target = last_goal if last_goal is not None else current
                 errors = [b-a for a,b in zip(current,target)]
@@ -812,10 +983,12 @@ class AlohaGraspPlanner:
         except TargetRejected as exc:
             self.execution_log('EXECUTION_REJECTED', reason=str(exc), feedback=self.feedback_diagnostics())
             self.follow_state = 'rejected'
+            self.status_message = str(exc)
             self.node.get_logger().warning(str(exc)+'; waiting for changed target')
         except Exception as exc:
             self.execution_log('EXECUTION_FAILED', reason=str(exc), feedback=self.feedback_diagnostics())
             self.follow_state = 'failed'
+            self.status_message = str(exc)
             self.node.get_logger().error(str(exc))
         finally:
             if self.follow_state not in ('failed', 'rejected'):

@@ -15,9 +15,15 @@
       max_velocity_scaling_factor: 0.1
       max_acceleration_scaling_factor: 0.1
     plans_per_orientation: 2
+    # Metres at gripper_link in the selected arm base frame.
+    ik_position_tolerance: 0.003
+    final_position_tolerance: 0.015
     ik_timeout: 0.08
     waypoint_step: 0.04
+    # Rounded to nearest encoder count; Cartesian tolerance is unchanged.
     waypoint_tolerance: 0.035
+    endpoint_correction: true
+    feedback_recovery_timeout: 0.5
     diagnostic_period: 1.0
     # Final convergence only; intermediate samples do not require settling.
     waypoint_timeout: 20.0

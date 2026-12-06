@@ -18,8 +18,10 @@ import torch
 
 if __package__:
     from .workspace_overlay import WorkspaceOverlay
+    from .object_targets import TARGET_LABELS, target_class_ids
 else:
     from workspace_overlay import WorkspaceOverlay
+    from object_targets import TARGET_LABELS, target_class_ids
 
 try:
     from ultralytics import YOLO
@@ -56,7 +58,9 @@ class RealSenseDetection(Node):
         self.model.to(self.device)
         self.get_logger().info(f"Loaded {model_path} with classes: {self.model.names}")
 
-        self.target_classes = ['truck', 'train', 'car']
+        self.target_classes = list(TARGET_LABELS)
+        self.target_class_ids = target_class_ids(self.model.names)
+        self.get_logger().info(f'Target objects: {self.target_classes}; class IDs: {self.target_class_ids}')
 
         # Subscriptions
         self.declare_parameter('rgb_topic', '/cam_high/camera/color/image_raw')
@@ -226,11 +230,11 @@ class RealSenseDetection(Node):
         # yolo detection
         if self.model is not None:
             try:
-                # Car/train/truck boxes for the same toy must compete across
+                # Cup/glass boxes for the same object must compete across
                 # classes; otherwise class-specific NMS can retain duplicates.
                 results = self.model(
                     bgr, device=self.device, verbose=False, conf=self.confidence,
-                    classes=[2, 6, 7], agnostic_nms=True, iou=0.50,
+                    classes=self.target_class_ids, agnostic_nms=True, iou=0.50,
                 )
                 if results:
                     boxes = results[0].boxes.cpu()

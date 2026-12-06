@@ -8,7 +8,7 @@ from aloha_tracking_perception.target_once import TargetOnce, select_point, map_
 
 
 def payload(**changes):
-    item=dict(label='truck',frame_id='follower_left/base_link',units='m',x=.5,y=.02,z=.1,stamp=100.)
+    item=dict(label='cup',frame_id='follower_left/base_link',units='m',x=.5,y=.02,z=.1,stamp=100.)
     item.update(changes)
     return json.dumps([item])
 
@@ -36,14 +36,14 @@ def test_invalid(data):
 
 
 def test_mapping_for_facing_bases():
-    assert map_target(1.,2.,'right')==pytest.approx((-.0348,-2.,.3))
-    assert map_target(1.,2.,'left')==(1.,2.,.3)
+    assert map_target(1.,2.,'right')==pytest.approx((-.0348,-2.,.35))
+    assert map_target(1.,2.,'left')==(1.,2.,.35)
 
 
 def test_right_mapping_not_applied_twice():
     n=tracker('right');TargetOnce.publish_next(n)
     p=n.publisher.publish.call_args.args[0]
-    assert (p.pose.position.x,p.pose.position.y,p.pose.position.z)==pytest.approx((.4652,-.02,.3))
+    assert (p.pose.position.x,p.pose.position.y,p.pose.position.z)==pytest.approx((.4652,-.02,.35))
     assert p.header.frame_id=='follower_right/base_link'
     assert n.latest[:2]==[.5,.02]
     TargetOnce.publish_next(n);n.publisher.publish.assert_called_once()
@@ -52,7 +52,7 @@ def test_right_mapping_not_applied_twice():
 def test_left_behavior_preserved():
     n=tracker();TargetOnce.publish_next(n)
     p=n.publisher.publish.call_args.args[0]
-    assert (p.pose.position.x,p.pose.position.y,p.pose.position.z)==(.5,.02,.3)
+    assert (p.pose.position.x,p.pose.position.y,p.pose.position.z)==(.5,.02,.35)
     assert p.header.frame_id=='follower_left/base_link'
 
 
@@ -124,13 +124,33 @@ def test_constructor_routes_right_and_left_to_separate_topics():
 
 
 def test_previous_detection_in_right_base():
-    assert map_target(.627,-.079,'right') == pytest.approx((.3382,.079,.3))
+    assert map_target(.627,-.079,'right') == pytest.approx((.3382,.079,.35))
 
 
 def test_midpoint_has_equal_forward_distance_from_both_bases():
-    assert map_target(.9652/2,0.,'right') == pytest.approx((.9652/2,0.,.3))
+    assert map_target(.9652/2,0.,'right') == pytest.approx((.9652/2,0.,.35))
 
 
-@pytest.mark.parametrize("label", ["car", "truck", "train"])
-def test_detector_vehicle_labels_are_accepted(label):
+@pytest.mark.parametrize("label", ["cup", "wine glass"])
+def test_detector_drinkware_labels_are_accepted(label):
     assert select_point(payload(label=label), "follower_left/base_link", 100.1, 1.) == [.5,.02,.1,100.]
+
+
+def test_fresh_but_lagging_ema_target_is_not_published():
+    with pytest.raises(ValueError, match='smoothing lag'):
+        select_point(payload(raw_position=dict(x=.55, y=.02, z=.1)),
+                     'follower_left/base_link', 100.1, 1.)
+    assert select_point(payload(raw_position=dict(x=.502, y=.02, z=.1)),
+                        'follower_left/base_link', 100.1, 1.)[:2] == [.5, .02]
+
+
+@pytest.mark.parametrize('raw', [False, {}, dict(x=float('nan'),y=.02,z=.1)])
+def test_invalid_filter_metadata_is_rejected(raw):
+    with pytest.raises(ValueError, match='Invalid raw position'):
+        select_point(payload(raw_position=raw), 'follower_left/base_link', 100.1, 1.)
+
+
+@pytest.mark.parametrize('label', ['car', 'truck', 'train', 'bottle', 'person'])
+def test_other_object_classes_are_rejected(label):
+    with pytest.raises(ValueError, match='cup/wine glass'):
+        select_point(payload(label=label), 'follower_left/base_link', 100.1, 1.)

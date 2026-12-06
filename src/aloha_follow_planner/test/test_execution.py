@@ -166,7 +166,7 @@ def test_permanent_final_error_does_not_report_success(virtual_clock,tolerance,l
                      tracking_pause_error=.05, stall_timeout=5.)
     plant=Plant(n,virtual_clock,lag=lag,hold_error=True)
     goal=[0.,.18,0.,0.,0.,0.]
-    with pytest.raises(ValueError,match='Final goal did not converge'):
+    with pytest.raises(TargetRejected,match='target not reached'):
         n.execute_path([[0.]*6,goal],{})
     assert plant.commands[-1][1]==pytest.approx(goal)
     assert abs(plant.q[1]-quantized_target(goal)[1][1])>tolerance

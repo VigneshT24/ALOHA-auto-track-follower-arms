@@ -9,6 +9,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from geometry_msgs.msg import PoseStamped
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
+from .object_targets import TARGET_LABELS
 
 
 def select_point(payload, frame, now, max_age):
@@ -19,8 +20,8 @@ def select_point(payload, frame, now, max_age):
     item = items[0]
     if not isinstance(item, dict):
         raise ValueError('Detection must be an object')
-    if item.get('label') not in ('car', 'truck', 'train'):
-        raise ValueError('Waiting for a car/truck/train detection')
+    if item.get('label') not in TARGET_LABELS:
+        raise ValueError('Waiting for a cup/wine glass detection')
     if item.get('frame_id') != frame or item.get('units') != 'm':
         raise ValueError('Require robot-base coordinates in metres')
     values = [item.get(key) for key in ('x', 'y', 'z', 'stamp')]
@@ -28,15 +29,24 @@ def select_point(payload, frame, now, max_age):
         raise ValueError('Require finite XYZ and timestamp')
     if not -.1 <= now - values[3] <= max_age:
         raise ValueError('Detection timestamp is stale or in the future')
+    # The EMA output carries the current raw measurement. A fresh timestamp does
+    # not make a lagging filtered position a current object location.
+    raw = item.get('raw_position')
+    if raw is not None:
+        if not isinstance(raw, dict) or any(type(raw.get(k)) not in (int, float)
+                or not math.isfinite(raw[k]) for k in ('x', 'y', 'z')):
+            raise ValueError('Invalid raw position in filtered detection')
+        if math.hypot(values[0]-raw['x'], values[1]-raw['y']) > .005:
+            raise ValueError('Waiting for filtered target to catch up: XY smoothing lag exceeds 5 mm')
     return values
 
 
 def map_target(x, y, arm):
     """Input: filtered LEFT-base metres. Right mapping is an experiment, not TF."""
     if arm == 'left':
-        return float(x), float(y), 0.300
+        return float(x), float(y), 0.350
     if arm == 'right':
-        return 0.9652 - float(x), -float(y), 0.300
+        return 0.9652 - float(x), -float(y), 0.350
     raise ValueError('arm must be left or right')
 
 
@@ -54,7 +64,7 @@ class TargetOnce(Node):
             orientation_x=0.0, orientation_y=0.7071067811865476,
             orientation_z=0.0, orientation_w=0.7071067811865476,
             reference_frame='follower_left/base_link', max_age=1.0,
-            preview_only=(arm == 'right'), minimum_target_change=0.02, acknowledgement_timeout=300.0)
+            preview_only=(arm == 'right'), minimum_target_change=0.01, acknowledgement_timeout=300.0)
         for key, value in defaults.items():
             self.declare_parameter(key, value)
         self.frame = self.get_parameter('reference_frame').value
@@ -92,7 +102,7 @@ class TargetOnce(Node):
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.status_subscription = self.create_subscription(String, self.get_parameter('status_topic').value, self.receive_status, qos)
         self.timer = self.create_timer(0.1, self.publish_next)
-        self.get_logger().info(f'{arm} targets on {outgoing}; preview_only={self.preview_only}; fixed Z=0.300 m')
+        self.get_logger().info(f'{arm} targets on {outgoing}; preview_only={self.preview_only}; fixed Z=0.350 m')
         if arm == 'right':
             self.get_logger().warning('MEASURED-SEPARATION APPROXIMATION: right X=0.9652-left-base X, right Y=-left-base Y; assumes facing bases aligned along left X. Verify before movement.')
 
@@ -127,16 +137,17 @@ class TargetOnce(Node):
             state = self.planner_status['state']
             if state == 'failed':
                 self.failed = True
-                self.get_logger().error('Planner failed. Following stopped; resolve the cause before restarting.')
+                self.get_logger().error('Planner failed. Following stopped: '+self.planner_status.get('message', 'resolve the cause before restarting'))
                 return
             if self.pending_stamp is not None:
                 completed = state in ('ready', 'rejected') and self.planner_status.get('goal_stamp') == self.pending_stamp
                 if completed:
                     self.get_logger().info('FOLLOW: previous target '+state+'; checking latest detection for movement')
                     if state == 'rejected':
-                        self.get_logger().warning('Target/path rejected; waiting for a changed position.')
+                        self.get_logger().warning('Target/path rejected: '+self.planner_status.get('message', '')+'; waiting for a changed position.')
                     self.pending_stamp = None
                 else:
+                    self.get_logger().info('FOLLOW WAIT: planner '+self.planner_status.get('stage', state), throttle_duration_sec=5.)
                     if time.monotonic()-self.pending_since > self.acknowledgement_timeout:
                         self.failed = True
                         self.get_logger().error('No target completion acknowledgement. Following stopped.')
@@ -144,15 +155,18 @@ class TargetOnce(Node):
             if state not in ('ready', 'rejected'):
                 return
         if self.latest is None:
+            self.get_logger().info('FOLLOW WAIT: no valid detection available', throttle_duration_sec=5.)
             return
         # Preview logs work even without a subscriber; motion requires a receiver.
         if not self.preview_only and self.publisher.get_subscription_count() == 0:
             return
         x, y, z, stamp = self.latest
         if not -0.1 <= self.get_clock().now().nanoseconds/1e9-stamp <= self.max_age:
+            self.get_logger().info('FOLLOW WAIT: latest detection is stale', throttle_duration_sec=5.)
             return
         if self.last_commanded_xy is not None:
             if math.hypot(x-self.last_commanded_xy[0], y-self.last_commanded_xy[1]) < self.minimum_target_change:
+                self.get_logger().info('FOLLOW WAIT: target has not moved enough since last attempt', throttle_duration_sec=5.)
                 return
         tx, ty, tz = map_target(x, y, self.arm)
         point = PoseStamped()
