@@ -43,8 +43,8 @@ def test_single_target_uses_fresh_publish_stamp_and_fixed_height():
 
 def test_child_python_is_system_python_even_with_conda_first():
     import subprocess
-    environment=trial.ros_environment(dict(PATH='/home/vignesh/miniconda3/bin:/usr/bin',
-        PYTHONHOME='/home/vignesh/miniconda3'))
+    environment=trial.ros_environment(dict(PATH='/opt/miniconda3/bin:/usr/bin',
+        PYTHONHOME='/opt/miniconda3'))
     assert 'PYTHONHOME' not in environment
     result=subprocess.run(['/usr/bin/env','python3','-c','import sys; print(sys.executable); print(sys.version_info.minor)'],
         env=environment,text=True,capture_output=True,check=True)

@@ -1,0 +1,12 @@
+# Stable names for the ALOHA Dynamixel adapters (U2D2 / FTDI). Copy, edit the serials, install:
+#   sudo cp udev/99-aloha.rules.example /etc/udev/rules.d/99-aloha.rules
+#   sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=tty
+# Find an adapter's serial (unplug/replug one at a time):
+#   udevadm info -a -n /dev/ttyUSB0 | grep 'ATTRS{serial}' | head -1
+# Check the result:  ls -l /dev/ttyDXL_*
+# Replace the placeholders with the serials of YOUR adapters. These four names are what the repo's
+# config files expect (src/aloha/config/{follower,leader}_modes_{left,right}.yaml).
+SUBSYSTEM=="tty", ATTRS{serial}=="REPLACE_FOLLOWER_LEFT_SERIAL",  ENV{ID_MM_DEVICE_IGNORE}="1", ATTR{device/latency_timer}="1", SYMLINK+="ttyDXL_follower_left"
+SUBSYSTEM=="tty", ATTRS{serial}=="REPLACE_FOLLOWER_RIGHT_SERIAL", ENV{ID_MM_DEVICE_IGNORE}="1", ATTR{device/latency_timer}="1", SYMLINK+="ttyDXL_follower_right"
+SUBSYSTEM=="tty", ATTRS{serial}=="REPLACE_LEADER_LEFT_SERIAL",    ENV{ID_MM_DEVICE_IGNORE}="1", ATTR{device/latency_timer}="1", SYMLINK+="ttyDXL_leader_left"
+SUBSYSTEM=="tty", ATTRS{serial}=="REPLACE_LEADER_RIGHT_SERIAL",   ENV{ID_MM_DEVICE_IGNORE}="1", ATTR{device/latency_timer}="1", SYMLINK+="ttyDXL_leader_right"

@@ -117,7 +117,7 @@ TASK_CONFIGS = {
     },
 
     'wave_hello': {
-        'dataset_dir': '/home/vignesh/dream_ai_aloha_integration/dataset',
+        'dataset_dir': DATA_DIR + '/wave_hello',
         'num_episodes': 5,
         'episode_len': 500, 
         'camera_names': ['cam_high', 'cam_left_wrist', 'cam_right_wrist']

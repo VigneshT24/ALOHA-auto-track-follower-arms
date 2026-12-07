@@ -5,12 +5,19 @@ import signal
 from functools import partial
 
 from aloha.constants import (
+    DT,
     DT_DURATION,
     FOLLOWER_GRIPPER_JOINT_CLOSE,
     LEADER2FOLLOWER_JOINT_FN,
     LEADER_GRIPPER_CLOSE_THRESH,
     LEADER_GRIPPER_JOINT_MID,
     START_ARM_POSE,
+)
+from aloha.rest_motion import (
+    FOLLOWER_REST_POSE,
+    REST_MOVING_TIME,
+    limit_violations,
+    rest_waypoints,
 )
 from aloha.robot_utils import (
     enable_gravity_compensation,
@@ -102,10 +109,60 @@ def press_to_start(
     print('Started!')
 
 
-def signal_handler(sig, frame, leader_bot_left, leader_bot_right):
+_lowering = False
+
+
+def lower_followers_to_rest(follower_bots) -> None:
+    """Slowly fold the followers to rest so they do not drop when teleop ends.
+
+    Setpoints are streamed at the teleop rate along a minimum-jerk curve, so the
+    motion does not depend on the driver's profile settings.
+    Stop teleop (Ctrl+C) BEFORE stopping the bringup: the driver turns torque off when it exits.
+    """
+    global _lowering
+    if _lowering:
+        return
+    _lowering = True
+    print(f'Lowering followers to rest over {REST_MOVING_TIME:.0f} s; keep the bringup running until this finishes...')
+    try:
+        starts = [list(bot.core.joint_states.position[:6]) for bot in follower_bots]
+        steps = max(1, int(REST_MOVING_TIME / DT))
+        waypoints = [rest_waypoints(start, FOLLOWER_REST_POSE, steps) for start in starts]
+        for step_targets in zip(*waypoints):
+            for bot, target in zip(follower_bots, step_targets):
+                bot.arm.set_joint_positions(target, blocking=False)
+            get_interbotix_global_node().get_clock().sleep_for(DT_DURATION)
+        print('Followers at rest. Safe to stop the bringup.')
+    except Exception as exc:  # never raise out of a shutdown path
+        print(f'Could not lower followers automatically ({exc}); support the arms before stopping the bringup.')
+
+
+def preflight_limits(bots: dict) -> bool:
+    """Refuse to start if any arm reads outside its motor position limits (e.g. a mis-fitted horn)."""
+    ok = True
+    for name, bot in bots.items():
+        try:
+            mins = bot.core.robot_get_motor_registers('group', 'arm', 'Min_Position_Limit')
+            maxs = bot.core.robot_get_motor_registers('group', 'arm', 'Max_Position_Limit')
+            positions = list(bot.core.joint_states.position[:6])
+            if len(mins) != 6 or len(maxs) != 6 or len(positions) != 6:
+                raise ValueError('unexpected register or joint state length')
+        except Exception as exc:
+            print(f'WARNING: could not check limits for {name} ({exc}); continuing without that check.')
+            continue
+        for joint, position, low, high in limit_violations(positions, mins, maxs):
+            ok = False
+            print(f'ERROR: {name} joint {joint + 1} reads {position:+.2f} rad, outside its limits '
+                  f'[{low:+.2f}, {high:+.2f}]. Check the horn fit and servo configuration.')
+    return ok
+
+
+def signal_handler(sig, frame, leader_bot_left, leader_bot_right, follower_bots, gravity_compensation=False):
     print('You pressed Ctrl+C!')
-    disable_gravity_compensation(leader_bot_left)
-    disable_gravity_compensation(leader_bot_right)
+    lower_followers_to_rest(follower_bots)
+    if gravity_compensation:
+        disable_gravity_compensation(leader_bot_left)
+        disable_gravity_compensation(leader_bot_right)
     exit(1)
 
 
@@ -138,12 +195,28 @@ def main(args: dict) -> None:
         iterative_update_fk=False,
     )
 
-    signal.signal(signal.SIGINT, partial(signal_handler, leader_bot_left=leader_bot_left, leader_bot_right=leader_bot_right))
+    _handler = partial(signal_handler, leader_bot_left=leader_bot_left, leader_bot_right=leader_bot_right, follower_bots=[follower_bot_left, follower_bot_right], gravity_compensation=gravity_compensation)
+    signal.signal(signal.SIGINT, _handler)
+    signal.signal(signal.SIGTERM, _handler)
 
     robot_startup(node)
 
-    disable_gravity_compensation(leader_bot_left)
-    disable_gravity_compensation(leader_bot_right)
+    # Only touch the gravity compensation service when it was requested (-g);
+    # without the interbotix_gravity_compensation node these calls wait forever.
+    if gravity_compensation:
+        disable_gravity_compensation(leader_bot_left)
+        disable_gravity_compensation(leader_bot_right)
+
+    all_bots = {
+        'follower_left': follower_bot_left,
+        'follower_right': follower_bot_right,
+        'leader_left': leader_bot_left,
+        'leader_right': leader_bot_right,
+    }
+    if not preflight_limits(all_bots):
+        print('Not starting: no arm was moved. Fix the arm above, then run teleop again.')
+        robot_shutdown(node)
+        return
 
     opening_ceremony(
         leader_bot_left,
@@ -175,6 +248,7 @@ def main(args: dict) -> None:
         # sleep DT
         get_interbotix_global_node().get_clock().sleep_for(DT_DURATION)
 
+    lower_followers_to_rest([follower_bot_left, follower_bot_right])
     robot_shutdown(node)
 
 

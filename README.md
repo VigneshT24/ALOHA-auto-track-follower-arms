@@ -289,6 +289,37 @@ Wait for the reported rest result before stopping the planner or bringup. This b
 - Stopping the planner does not command a return to rest or torque-off. The motors may retain their last goal.
 - Restart the planner and detector before tracking again after a rest request.
 
+## Teleoperation (lab demos)
+
+Two leader arms (WX250S) drive the two followers directly. This is separate from the tracking project and is used for demos. Run the commands from the repository root in a fresh shell (after building, see above) and keep **both terminals open**.
+
+0. One-time: `/usr/bin/python3 -m pip install --target "$HOME/.local/aloha-np1" --no-deps modern_robotics` (needed by the Interbotix arm module). Use NumPy 1.x (`numpy==1.26.4`) in that same folder with `PYTHONPATH` as shown below if the system has NumPy 2.
+1. Plug in the four Dynamixel adapters. They need stable names (`/dev/ttyDXL_{follower,leader}_{left,right}`): see `udev/99-aloha.rules.example`.
+2. Terminal 1, bringup (bench rig: no mobile base, joystick, cameras or gravity compensation):
+
+   ```bash
+   unset AMENT_PREFIX_PATH COLCON_PREFIX_PATH CMAKE_PREFIX_PATH PYTHONPATH
+   source /opt/ros/humble/setup.bash && source install/local_setup.bash
+   export PYTHONPATH=$HOME/.local/aloha-np1:$PYTHONPATH
+   ros2 launch aloha aloha_bench.launch.py
+   ```
+
+3. Terminal 2, once all four drivers report "up":
+
+   ```bash
+   ros2 run aloha dual_side_teleop.py
+   ```
+
+   It checks every arm against its motor limits (and refuses to start, without moving anything, if one reads outside them), moves all four arms to the start pose, then waits for both leader grippers to close and starts copying.
+4. **To stop:** press Ctrl+C in Terminal 2 and **wait for "Followers at rest. Safe to stop the bringup."** (about 16 s; the followers fold down smoothly). Only then press Ctrl+C in Terminal 1. The driver turns torque off when it exits, so stopping the bringup first lets the followers drop.
+
+Notes:
+
+- Support the leaders while they move to the start pose.
+- If the teleop script hangs after Ctrl+C, the bringup was probably already stopped; support the followers by hand.
+- Gravity compensation (`-g`) needs the `interbotix_gravity_compensation` package, which is not part of this repository.
+- If one joint moves the opposite way on a leader or a follower, a servo was probably mounted the other way round. Compare Drive Mode against the config YAML (`aloha_wx250s*.yaml`, `aloha_vx300s.yaml`) rather than flipping signs in code. `aloha_wx250s_left.yaml` is an example (the left leader's wrist angle is reversed).
+
 ## Tests and diagnostic tools
 
 Run package tests after building and sourcing the selected environment:
