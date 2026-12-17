@@ -45,6 +45,7 @@ rosbag2_*/
 *.log
 core
 core.*
+!**/xs_robot/core.py
 
 # Keep source calibration YAMLs, meshes, .setup_assistant, COLCON_IGNORE,
 # upstream licenses and the supplied models/yolov8m.pt under version control.
