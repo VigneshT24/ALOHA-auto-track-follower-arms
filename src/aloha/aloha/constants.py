@@ -48,6 +48,19 @@ LEADER_GRIPPER_JOINT_CLOSE = -0.0552
 FOLLOWER_GRIPPER_JOINT_OPEN = 1.6214
 FOLLOWER_GRIPPER_JOINT_CLOSE = 0.6197
 
+# Closed position of each follower gripper in teleop, measured by hand with
+# the fingers just touching. Re-measure if the fingers or horns change.
+TELEOP_GRIPPER_JOINT_CLOSE_LEFT = 0.29
+TELEOP_GRIPPER_JOINT_CLOSE_RIGHT = 0.35
+
+
+def teleop_gripper_command(leader_joint: float, follower_close: float) -> float:
+    """Map a leader gripper angle to a follower command, never past closed."""
+    x = (leader_joint - LEADER_GRIPPER_JOINT_CLOSE) / (
+        LEADER_GRIPPER_JOINT_OPEN - LEADER_GRIPPER_JOINT_CLOSE)
+    return max(x, 0.0) * (FOLLOWER_GRIPPER_JOINT_OPEN - follower_close) + follower_close
+
+
 ### Helper functions
 
 LEADER_GRIPPER_POSITION_NORMALIZE_FN = lambda x: (x - LEADER_GRIPPER_POSITION_CLOSE) / (LEADER_GRIPPER_POSITION_OPEN - LEADER_GRIPPER_POSITION_CLOSE)

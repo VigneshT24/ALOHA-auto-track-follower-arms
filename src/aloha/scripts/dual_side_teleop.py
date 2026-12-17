@@ -7,8 +7,9 @@ from functools import partial
 from aloha.constants import (
     DT,
     DT_DURATION,
-    FOLLOWER_GRIPPER_JOINT_CLOSE,
-    LEADER2FOLLOWER_JOINT_FN,
+    TELEOP_GRIPPER_JOINT_CLOSE_LEFT,
+    TELEOP_GRIPPER_JOINT_CLOSE_RIGHT,
+    teleop_gripper_command,
     LEADER_GRIPPER_CLOSE_THRESH,
     LEADER_GRIPPER_JOINT_MID,
     START_ARM_POSE,
@@ -78,7 +79,10 @@ def opening_ceremony(
     # move grippers to starting position
     move_grippers(
         [leader_bot_left, follower_bot_left, leader_bot_right, follower_bot_right],
-        [LEADER_GRIPPER_JOINT_MID, FOLLOWER_GRIPPER_JOINT_CLOSE] * 2,
+        [
+            LEADER_GRIPPER_JOINT_MID, TELEOP_GRIPPER_JOINT_CLOSE_LEFT,
+            LEADER_GRIPPER_JOINT_MID, TELEOP_GRIPPER_JOINT_CLOSE_RIGHT,
+        ],
         moving_time=0.5
     )
 
@@ -237,11 +241,13 @@ def main(args: dict) -> None:
         follower_bot_left.arm.set_joint_positions(leader_left_state_joints, blocking=False)
         follower_bot_right.arm.set_joint_positions(leader_right_state_joints, blocking=False)
         # sync gripper positions
-        gripper_left_command.cmd = LEADER2FOLLOWER_JOINT_FN(
-            leader_bot_left.core.joint_states.position[6]
+        gripper_left_command.cmd = teleop_gripper_command(
+            leader_bot_left.core.joint_states.position[6],
+            TELEOP_GRIPPER_JOINT_CLOSE_LEFT,
         )
-        gripper_right_command.cmd = LEADER2FOLLOWER_JOINT_FN(
-            leader_bot_right.core.joint_states.position[6]
+        gripper_right_command.cmd = teleop_gripper_command(
+            leader_bot_right.core.joint_states.position[6],
+            TELEOP_GRIPPER_JOINT_CLOSE_RIGHT,
         )
         follower_bot_left.gripper.core.pub_single.publish(gripper_left_command)
         follower_bot_right.gripper.core.pub_single.publish(gripper_right_command)
