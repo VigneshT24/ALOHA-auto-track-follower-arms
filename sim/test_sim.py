@@ -236,7 +236,7 @@ def test_virtual_hand_only_confirms_after_being_moved_and_released():
     hand.release()
     assert hand.observation() is None  # The release restarts confirmation.
 
-    for timestamp in np.linspace(0.0, 1.4, 15):
+    for timestamp in np.linspace(0.0, gate.duration - 0.05, 15):
         data.time = timestamp
         assert gate.update(hand.observation()) is None
     hand.grab()
@@ -244,10 +244,10 @@ def test_virtual_hand_only_confirms_after_being_moved_and_released():
     hand.release()
     assert gate.update(hand.observation()) is None
 
-    for timestamp in np.linspace(2.0, 3.4, 15):
+    for timestamp in np.linspace(2.0, 2.0 + gate.duration - 0.05, 15):
         data.time = timestamp
         assert gate.update(hand.observation()) is None
-    data.time = 3.5
+    data.time = 2.0 + gate.duration + 1e-6
     xy = gate.update(hand.observation())
     np.testing.assert_allclose(xy, (0.31, 0.10))
     hand.confirm(xy)
@@ -268,7 +268,7 @@ def test_grasp_mode_picks_holds_transports_and_places_both_arms(monkeypatch):
     drops = ((0.38, 0.12), (BASE_SEPARATION - 0.38, -0.12))
     completed = []
 
-    from hand_target import VirtualHand
+    from hand_target import StableHandTarget, VirtualHand
     hand = VirtualHand(model, data)
     place_vial(model, data, (BASE_SEPARATION / 2, 0.0))
 
@@ -305,7 +305,7 @@ def test_grasp_mode_picks_holds_transports_and_places_both_arms(monkeypatch):
                 self.lifted_height = data.xpos[vial, 2]
                 self.hold_started = data.time
             elif message == 'Transporting at constant height':
-                assert data.time - self.hold_started >= 3.0
+                assert data.time - self.hold_started >= 1.5 + StableHandTarget().duration
                 assert not hand.visible
                 np.testing.assert_allclose(hand.marker, drops[len(completed)])
             elif message == 'Lowering vertically':

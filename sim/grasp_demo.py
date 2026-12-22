@@ -12,9 +12,9 @@ from aloha_sim import (build, move, outside_workspace, place_vial, plan_hover,
 logger = logging.getLogger(__name__)
 
 # Estimated center of the gripping surfaces in the Menagerie gripper frame.
-TCP_OFFSET = np.array([0.144, 0.0, -0.0035])
+# TCP_OFFSET = np.array([0.144, 0.0, -0.0035])
 LIFT_HEIGHT = 0.06
-GRASP_CLOSING_POSITION = 0.018
+# GRASP_CLOSING_POSITION = 0.018
 MIN_PICKUP_HEIGHT = 0.04
 HEIGHT_TOLERANCE = 0.006
 PLACEMENT_TOLERANCE = 0.015
@@ -155,7 +155,8 @@ def run_grasp_cycle(model, data, arm, drop_target, callback=None, status=None,
     hover = arm.tip_in_base(data)
     target = base_rotation.T @ (data.xpos[vial] - data.xpos[arm.base])
     target[2] += 0.005
-    grasp_position = target - rotation @ TCP_OFFSET
+    # grasp_position = target - rotation @ TCP_OFFSET
+    grasp_position = target - rotation @ arm.tcp_offset
     lift_position = grasp_position + np.array([0.0, 0.0, LIFT_HEIGHT])
 
     descent = plan_cartesian(arm, hover, grasp_position, arm.measured(data), quat)
@@ -168,7 +169,8 @@ def run_grasp_cycle(model, data, arm, drop_target, callback=None, status=None,
     report('Descending')
     execute(descent)
     report('Closing fingers')
-    move_gripper(GRASP_CLOSING_POSITION)
+    # move_gripper(GRASP_CLOSING_POSITION)
+    move_gripper(arm.grasp_closing_position)
     report('Lifting')
     execute(lift)
     held_height = float(data.xpos[vial, 2])

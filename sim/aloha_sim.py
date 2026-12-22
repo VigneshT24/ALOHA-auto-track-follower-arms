@@ -21,8 +21,8 @@ TARGET_Z = 0.250 # absolute, in the arm base frame
 REST = (0.0, -1.85, 1.60, 0.0, -1.85, 0.0) # folded rest, just inside the joint limits
 READY = (0.0, -0.96, 1.16, 0.0, -0.3, 0.0) # Menagerie neutral pose
 GRASP = np.array([math.sqrt(0.5), 0.0, math.sqrt(0.5), 0.0]) # w x y z
-MAX_VEL = 5
-MAX_ACC = 10
+MAX_VEL = 2.0
+MAX_ACC = 3.0
 JOINT_MARGIN = 0.05
 REACH_MIN = 0.15
 REACH_MAX = 0.50
@@ -38,10 +38,29 @@ PARK_SETTLE_NOTICE = 0.75
 DOWN = np.array([0.0, 0.0, -1.0])
 
 
-def build(tracking_side=None):
+def build(tracking_side=None, gripper='menagerie'):
     if not MODEL.exists():
         raise SystemExit('Model not found. Run sim/setup.sh first.')
     spec = mujoco.MjSpec.from_file(str(MODEL))
+    from camera_d435 import apply_d435_camera
+
+    apply_d435_camera(spec)
+    if gripper == 'v22e4':
+        from gripper_v22e4 import apply_v22e4_gripper
+        apply_v22e4_gripper(spec)
+        tcp_offset = [0.1986, 0.0, 0.0]
+        closing_position = 0.016
+    else:
+        tcp_offset = [0.144, 0.0, -0.0035]
+        closing_position = 0.018
+    for side in ARM_SIDES:
+        spec.body(f'{side}/gripper_link').add_site(
+            name=f'{side}/grasp_tcp',
+            pos=tcp_offset,
+            size=[0.004],
+            group=5
+        )
+    spec.add_numeric(name='grasp_closing_position', data=[closing_position])
     for side, x in (('left', 0.0), ('right', BASE_SEPARATION)):
         spec.body(f'{side}/base_link').pos = [x, 0.0, 0.02]
     world = spec.worldbody
@@ -98,7 +117,18 @@ def build(tracking_side=None):
             if body.name.startswith(prefixes):
                 body.gravcomp = 1.0
     model = spec.compile()
-    return model, mujoco.MjData(model)
+    data = mujoco.MjData(model)
+
+    if gripper == 'v22e4':
+        for side in ARM_SIDES:
+            for finger in ('left', 'right'):
+                joint = model.joint(f'{side}/{finger}_finger')
+                data.qpos[joint.qposadr[0]] = 0.037
+
+            actuator = model.actuator(f'{side}/gripper')
+            data.ctrl[actuator.id] = 0.037
+
+    return model, data
 
 
 def place_vial(model, data, xy):
@@ -128,6 +158,8 @@ class Arm:
         self.act = np.array([model.actuator(f'{side}/{n}').id for n in JOINTS])
         self.base = model.body(f'{side}/base_link').id
         self.tip = model.body(f'{side}/gripper_link').id
+        self.tcp_offset = model.site(f'{side}/grasp_tcp').pos.copy()
+        self.grasp_closing_position = float(model.numeric('grasp_closing_position').data[0])
         self.ik_data = mujoco.MjData(model)
 
     def set(self, data, q):
@@ -806,10 +838,11 @@ def main():
     parser.add_argument('--native-viewer', action='store_true', help='open the standard MuJoCo UI')
     parser.add_argument('--grasp', action='store_true', help='Enable automatic grasp-and-place cycles')
     parser.add_argument('--demo-speed', type=int, choices=(1, 2, 3), default=1)
+    parser.add_argument('--gripper', choices=('menagerie', 'v22e4'), default='menagerie')
     args = parser.parse_args()
     if args.grasp and (args.headless or args.native_viewer):
         parser.error('--grasp requires the interactive drag viewer; use grasp_demo.py for headless testing.')
-    model, data = build(tracking_side=args.arm)
+    model, data = build(tracking_side=args.arm, gripper=args.gripper)
     arms = start(model, data)
     coordinated = args.arm == 'coord'
     initial_side = 'left' if coordinated else args.arm
