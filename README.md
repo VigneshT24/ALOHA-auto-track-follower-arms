@@ -1,12 +1,178 @@
 # ALOHA auto-track follower arms
 
-YOLO-based object following for the left and right Mobile ALOHA follower arms, using an overhead RealSense camera and MoveIt planning.
+Object tracking and coordinated manipulation for the Mobile ALOHA platform. The project combines a ROS 2 perception and MoveIt planning pipeline for physical follower-arm tracking with an interactive MuJoCo simulation for developing dual-arm manipulation before hardware deployment.
 
-The detector estimates an object's position, maps it into the selected arm's base frame, and asks the planner for a reachable pose. The planner compares several grasp orientations and IK solutions, scores the resulting paths, and displays or executes the selected path. The current application follows a toy vehicle at a fixed height; it does not grasp it.
+- [Offline MuJoCo simulation](#offline-mujoco-simulation) — run coordinated tracking and pick-and-place on a desktop without access to the robot.
+- [Physical robot integration](#project-status) — hardware project status, ROS setup, perception, planning and execution instructions.
+
+## Offline MuJoCo simulation
+
+The simulator in [`sim/`](sim/) approximates the lab's Trossen Robotics Mobile ALOHA setup using the two VX300S follower arms at their measured 0.9652 m base separation, D435i wrist camera models, elevated arm supports and selectable gripper geometry.
+
+It provides an offline environment for developing coordinated motion planning, physical-contact grasping, height-constrained transport, and hand-directed object placement. It runs locally without ROS, camera input or access to the physical robot. The longer-term goal is to use MuJoCo as a dashboard synchronized with real-world perception and arm feedback.
+
+### Simulation setup
+
+From the repository root on Ubuntu or WSL2:
+
+```bash
+sim/setup.sh
+```
+
+The setup script creates a Python virtual environment, installs dependencies, downloads the pinned [MuJoCo Menagerie ALOHA model](https://github.com/google-deepmind/mujoco_menagerie/tree/main/aloha) (BSD-3-Clause), and runs the simulation regression tests. Python 3.10 is supported, with MuJoCo pinned to 3.17.0. Interactive runs require a working graphical display.
+
+### Coordinated pick-and-place
+
+```bash
+# Coordinated manipulation with the lab's approximate V22E4 gripper
+sim/.venv/bin/python sim/aloha_sim.py --arm coord --grasp --gripper v22e4
+
+# Coordinated manipulation with the original Menagerie gripper
+sim/.venv/bin/python sim/aloha_sim.py --arm coord --grasp
+
+# Individual arm manipulation
+sim/.venv/bin/python sim/aloha_sim.py --arm left --grasp --gripper v22e4
+sim/.venv/bin/python sim/aloha_sim.py --arm right --grasp --gripper v22e4
+
+# Speed up the simulation for a demonstration
+sim/.venv/bin/python sim/aloha_sim.py --arm coord --grasp --gripper v22e4 --demo-speed 3
+```
+
+The `--gripper` option accepts `menagerie` (default) or `v22e4`. The V22E4 model uses provisional jaw geometry derived from the supplied URDF. The `--demo-speed` option accepts 1, 2 or 3 and increases the simulation steps per rendered frame during startup and grasp cycles. Use 1 for normal operation.
+
+#### Interaction sequence
+
+1. Both arms begin in the elevated `REST` pose and smoothly unfold into `READY` while the small blue vial starts at the center of the table. In single-arm mode, the selected arm performs the startup transition.
+2. Left-click and drag the vial into the desired pickup position, then release it. The controller selects a reachable arm and locks further vial dragging during manipulation.
+3. The arm moves to the hover pose, opens its fingers, descends, grasps the vial through physical contact and lifts it.
+4. A movable virtual hand appears with a red dot marking its palm center. The arm holds the lifted vial while waiting for a destination.
+5. Drag the hand into the carrying arm's workspace and release it. The target must remain stable for 0.5 seconds of simulation time.
+6. The planner checks horizontal transport, vertical lowering, retreat and a complete return-to-READY trajectory before accepting the destination. It tries an alternative return route if the direct route fails. If the target is rejected, reposition the hand while the arm continues holding the object.
+7. Once accepted, the hand disappears and the red dot remains at the destination. The arm moves horizontally at the lifted height, lowers vertically, opens its fingers and retreats.
+8. After verifying placement and returning to `READY`, the controller unlocks the vial. A new drag and release starts another cycle.
+
+The window title and terminal report the current manipulation stage. A failed placement or unsafe carrying condition stops the cycle and keeps the object locked.
+
+### Viewer controls
+
+| Control | Action |
+| --- | --- |
+| Left-click and drag | Reposition the vial or virtual hand when available |
+| Arrow keys | Orbit and tilt the camera |
+| Mouse wheel / two-finger touchpad scroll | Zoom towards the surface under the cursor |
+| `+` or `=` / `-` | Zoom in / out |
+| Home | Reset the camera view |
+| M | Toggle measurement mode |
+| Left-click twice in measurement mode | Select two surface points and display their separation |
+| 1 / 2 | Open / close the left gripper |
+| 3 / 4 | Open / close the right gripper |
+| Esc | Close the viewer |
+
+Measurement mode shows two yellow markers, a connecting line, the 3D straight-line distance and signed world-axis X, Y and Z differences in millimetres. The selected points follow their respective bodies as they move. A third click starts a new measurement. Press M again to resume object dragging.
+
+Manual gripper commands and vial dragging are disabled during the startup transition and when an automatic grasp cycle locks the vial.
+
+### Tracking-only modes
+
+Omit `--grasp` to follow the vial at hover height.
+
+```bash
+sim/.venv/bin/python sim/aloha_sim.py --arm left
+sim/.venv/bin/python sim/aloha_sim.py --arm right
+sim/.venv/bin/python sim/aloha_sim.py --arm coord
+sim/.venv/bin/python sim/aloha_sim.py --arm coord --gripper v22e4
+sim/.venv/bin/python sim/aloha_sim.py --arm right --native-viewer
+```
+
+The custom viewer supports vial dragging and measurement tools. The optional `--native-viewer` flag opens the standard MuJoCo interface and is available for tracking-only runs.
+
+The hover planner uses Cartesian waypoints with a 0.250 m minimum height for the gripper-link origin in its base frame, plus a 5 mm command margin. Simulation gravity compensation reduces sag on the active arm.
+
+The forward cutoff is 0.450 m from each base, and the radial XY workspace is 0.15–0.50 m. In world coordinates, the left arm tracks up to X = 0.450 m and the right arm tracks from X = 0.5152 m. Both arms hold in the uncovered gap.
+
+In coordination mode, the outgoing arm returns to `READY` before the incoming arm moves. Exiting reach stops tracking immediately. Starting or resuming tracking requires 120 ms of continuous reachability. If return IK fails, the outgoing arm can retrace its prior commands.
+
+### Static support and REST pose preview
+
+Inspect the support fit and measure model dimensions with the arms stationary in `REST`:
+
+```bash
+PYTHONPATH=sim sim/.venv/bin/python - <<'PY'
+import time
+from aloha_sim import REST, build, start, drag_viewer
+
+model, data = build('coord', 'v22e4')
+start(model, data, pose=REST)
+
+with drag_viewer(model, data) as window:
+    while window.is_running():
+        window.sync()
+        time.sleep(0.016)
+PY
+```
+
+Press M to measure the support and controller enclosure. The preview holds the model at the selected joint configuration for visual inspection.
+
+### Headless simulation tests and demos
+
+```bash
+# Tracking and arm handover demonstrations
+sim/.venv/bin/python sim/aloha_sim.py --arm coord --headless
+sim/.venv/bin/python sim/aloha_sim.py --arm coord --gripper v22e4 --headless
+
+# Simulated grasping and placement with scripted destination coordinates
+# The standalone grasp demo uses the Menagerie gripper
+sim/.venv/bin/python sim/grasp_demo.py --arm left
+sim/.venv/bin/python sim/grasp_demo.py --arm right
+
+# Custom pickup and destination in world-frame metres
+sim/.venv/bin/python sim/grasp_demo.py --arm left --pick 0.33 0.0 --drop 0.38 0.12
+
+# Regression suite
+sim/.venv/bin/python -m pytest sim/test_sim.py -q
+```
+
+The suite covers joint limits and forward kinematics, coordinate mapping, reach cutoffs, REST-to-READY startup, handover behavior, interrupted motion, stationary hand-target confirmation, and repeatable coordinated pick-and-place.
+
+### Simulation code organization
+
+| File | Responsibility |
+| --- | --- |
+| [aloha_sim.py](sim/aloha_sim.py) | Model setup, arm kinematics, startup, hover trajectories, coordination and interactive viewer |
+| [grasp_demo.py](sim/grasp_demo.py) | Cartesian approach, physical-contact grasp, lift, transport, placement and return-path validation |
+| [hand_target.py](sim/hand_target.py) | Virtual hand geometry, timestamped XY observations and stationary-target confirmation |
+| [gripper_v22e4.py](sim/gripper_v22e4.py) | URDF-based approximation of the lab's V22E4 gripper |
+| [camera_d435.py](sim/camera_d435.py) | Wrist camera geometry and approximated mounts |
+| [arm_support.py](sim/arm_support.py) | Elevated support geometry and positioning |
+| [assets/](sim/assets/) | Local CAD-derived meshes |
+| [test_sim.py](sim/test_sim.py) | Simulation regression tests |
+
+### Simulation development roadmap
+
+**Phase 1 — Offline simulation.** Refine grasp reliability, workspace handling, coordinated motion, collision clearance and the interactive pick-and-place sequence.
+
+- [ ] Finalize the V22E4 gripper once the remaining jaw CAD is available and validate its grasp geometry.
+- [x] ~~Integrate elevated arm supports, adjust REST and implement the startup transition.~~ Physical printing and fit verification are pending.
+- [ ] Implement long-range coordinated manipulation, including a shared reachable placement zone and an inter-arm handshake so the second arm can complete delivery when the first cannot reach the final target.
+
+**Phase 2 — Physical Mobile ALOHA integration.** The platform has two follower arms, two leader arms, a high-mounted RealSense D435i camera (`cam_high`) and two D435i wrist cameras. The high camera will provide object and hand detections, with calibrated coordinates passed to the manipulation logic. The wrist cameras may support future grasp refinement. The goal is to display real joint feedback and perception data in MuJoCo while delivering validated motion commands to the physical follower arms.
+
+The existing manipulation code separates target selection and motion execution. Hardware integration will require calibrated camera transforms, actual gripper geometry and actuator parameters, ROS integration, and physical trajectory and collision-clearance validation.
+
+### Current simulation model limits
+
+- The vial has a 30 mm body diameter, 45 mm height and 40 g simulated mass. It is grasped by frictional contact. Mouse repositioning sets its initial pose directly, and the virtual hand is a non-colliding XY destination target.
+- Transport uses constant-height Cartesian waypoints, sampled collision checks, and a 6 mm height-loss tolerance. Return paths are screened against the table, other arm and placed vial. Continuous collision planning and experimental hardware validation remain future work.
+- The selectable V22E4 gripper uses approximate jaw geometry, URDF mass and inertia, and estimated grasp parameters. The actual CAD, contact friction and actuator behavior still need validation.
+- The D435i camera enclosures and mounts approximate the physical hardware. Camera perception and calibration are outside the current simulation.
+- The elevated supports are visual-only meshes. Their printed fit, load-bearing behavior and physical contact with the arms remain unverified.
+- The simulated shoulder uses a single actuator and does not reproduce the physical joint-reference and dual-motor issues described in the hardware status section below.
 
 ## Project status
 
 **Work in progress. This is a development snapshot, not a finished robot application.**
+
+The physical hardware application uses YOLO-based following for the left and right follower arms, an overhead RealSense camera and MoveIt. The detector estimates an object's position, maps it into the selected arm's base frame, and asks the planner for a reachable pose. The planner compares grasp orientations and IK solutions, scores the resulting paths, and displays or executes the selected path. Current hardware testing focuses on following a toy vehicle at a fixed height.
 
 - **Left follower:** tracking operated in earlier testing. Current testing is blocked by a shoulder reference/calibration issue on our hardware. The folded physical pose reports shoulder encoder positions outside the configured joint range, so the planner refuses to execute. The software is intended to be reusable on a correctly configured ALOHA arm, but that has not yet been verified on another robot.
 - **Right follower:** movement and repeated-target following have worked in testing, but accuracy has drifted across successive target moves. Return-to-rest has also failed, including an earlier path that lowered the end effector toward the table. The latest code adds an upward/inward retreat and clearance checks; extended hardware validation is still pending.
@@ -28,6 +194,7 @@ src/
   interbotix_ros_manipulators/ 
   interbotix_ros_toolboxes/    
 models/yolov8m.pt        
+sim/                         Offline MuJoCo simulation
 requirements-yolo.txt       
 diagnostics/                  
 reference/                     
