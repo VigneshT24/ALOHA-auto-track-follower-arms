@@ -39,11 +39,12 @@ def plan_cartesian(arm, start_pos, end_pos, seed, quat):
     return np.array(path)
 
 
-def carrying_path_clear(model, data, arm, path, *, allow_table_contact=False):
+def carrying_path_clear(model, data, arm, path, *, allow_table_contact=False,
+                        released_position=None):
     """Screen sampled poses for contact with the table or the other arm.
 
-    The vial is positioned relative to the current tool pose for these checks.
-    The actual carried vial is still simulated with frictional finger contact.
+    During transport the vial follows the tool. After release it stays at the
+    planned drop position, with the gripper open.
     """
     sample = mujoco.MjData(model)
     sample.qpos[:] = data.qpos
@@ -58,12 +59,25 @@ def carrying_path_clear(model, data, arm, path, *, allow_table_contact=False):
     active_prefix = f'{arm.side}/'
     other_prefix = 'right/' if arm.side == 'left' else 'left/'
 
+    if released_position is not None:
+        opening = model.actuator(f'{arm.side}/gripper').ctrlrange[1]
+        for finger in ('left', 'right'):
+            sample.qpos[model.joint(f'{arm.side}/{finger}_finger').qposadr[0]] = opening
+        sample.qpos[vial_address:vial_address + 7] = [*released_position, 1.0, 0.0, 0.0, 0.0]
+        # Check intermediate joint positions, including the final folding motion.
+        samples = [path[:1]]
+        for begin, end in zip(path[:-1], path[1:]):
+            intervals = max(1, int(np.ceil(np.max(np.abs(end - begin)) / 0.03)))
+            samples.append(np.linspace(begin, end, intervals + 1)[1:])
+        path = np.vstack(samples)
+
     for q in path:
         sample.qpos[arm.qpos] = q
         mujoco.mj_kinematics(model, sample)
-        sample.qpos[vial_address:vial_address + 3] = (
-            vial_position + sample.xpos[arm.tip] - tool_position
-        )
+        if released_position is None:
+            sample.qpos[vial_address:vial_address + 3] = (
+                vial_position + sample.xpos[arm.tip] - tool_position
+            )
         mujoco.mj_forward(model, sample)
         for contact in sample.contact[:sample.ncon]:
             if contact.dist > 0.0:
@@ -75,9 +89,38 @@ def carrying_path_clear(model, data, arm, path, *, allow_table_contact=False):
             hits_table = table in (contact.geom1, contact.geom2)
             if ((active or carrying_vial) and other
                     or active and hits_table
+                    or released_position is not None and active and carrying_vial
                     or carrying_vial and hits_table and not allow_table_contact):
                 return False
     return True
+
+
+def plan_return_after_drop(model, data, arm, retreat_path, retreat, pickup_hover,
+                           quat, released_position):
+    """Plan a direct return, or retrace towards the pickup at the retreat height."""
+    def clear(path):
+        return path is not None and carrying_path_clear(
+            model, data, arm, path, allow_table_contact=True,
+            released_position=released_position,
+        )
+
+    if not clear(retreat_path):
+        return None
+    direct = plan_hover(arm, retreat_path[-1], None, ready=True)
+    if clear(direct):
+        return direct
+
+    # Keep the gripper pointing down while moving back towards the pickup.
+    # The vial has already been placed, so only the empty arm travels back.
+    waypoint = np.array([*pickup_hover[:2], retreat[2]])
+    retract = plan_cartesian(arm, retreat, waypoint, retreat_path[-1], quat)
+    if retract is not None:
+        finish = plan_hover(arm, retract[-1], None, ready=True)
+        if finish is not None:
+            alternative = np.vstack((retract, finish[1:]))
+            if clear(alternative):
+                return alternative
+    return None
 
 
 def vial_on_table(model, data):
@@ -94,7 +137,7 @@ def vial_on_table(model, data):
 
 
 def run_grasp_cycle(model, data, arm, drop_target, callback=None, status=None,
-                    target_accepted=None):
+                    target_accepted=None, return_planned=None):
     """Execute one cycle from hover; drop_target supplies confirmed world XY.
 
     Returning None from drop_target keeps the arm stationary with its fingers
@@ -137,6 +180,7 @@ def run_grasp_cycle(model, data, arm, drop_target, callback=None, status=None,
         for q in path[1:]:
             move(model, data, arm, q, speed=CARTESIAN_SPEED, settle=0.0,
                  callback=after_step)
+        data.ctrl[arm.act] = path[-1]
         for _ in range(600):
             mujoco.mj_step(model, data)
             after_step()
@@ -222,8 +266,17 @@ def run_grasp_cycle(model, data, arm, drop_target, callback=None, status=None,
                                           allow_table_contact=True)):
             report('Drop trajectory would contact the table or other arm. Choose another location.')
             continue
+        return_path = plan_return_after_drop(
+            model, data, arm, retreat_path, retreat, current, quat,
+            [*xy, initial_height],
+        )
+        if return_path is None:
+            report('No clear return to READY from this drop. Choose another location.')
+            continue
         break
 
+    if return_planned is not None:
+        return_planned(return_path)
     if target_accepted is not None:
         target_accepted(xy)
 

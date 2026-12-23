@@ -93,11 +93,12 @@ def test_tracking_holds_at_cutoff_and_resumes_after_sub_deadband_crossing(side, 
     np.testing.assert_allclose(arm.tip_in_base(data), (.40, .20, TARGET_Z), atol=.01)
 
 
-def test_right_viewer_starts_at_ready_and_tracks_without_moving_truck(monkeypatch):
+def test_right_viewer_moves_from_rest_to_ready_and_tracks_without_moving_truck(monkeypatch):
     from contextlib import nullcontext
 
     class StationaryViewer:
         frames = 0
+        locked = False
 
         def is_running(self):
             return self.frames < 750
@@ -105,15 +106,31 @@ def test_right_viewer_starts_at_ready_and_tracks_without_moving_truck(monkeypatc
         def sync(self):
             self.frames += 1
 
+        def lock_grasp(self):
+            self.locked = True
+
+        def unlock_grasp(self):
+            self.locked = False
+
+        def set_status(self, message):
+            pass
+
+    def open_viewer(model, data, grasp_mode):
+        from aloha_sim import Arm
+        np.testing.assert_allclose(Arm(model, 'right').measured(data), REST)
+        return nullcontext(StationaryViewer())
+
     def check_startup(model, data, arm, viewer, ready_hold):
-        np.testing.assert_allclose(arm.measured(data), READY)
+        np.testing.assert_allclose(arm.measured(data), READY, atol=0.02)
+        np.testing.assert_allclose(data.ctrl[arm.act], READY)
+        assert not viewer.locked
         np.testing.assert_allclose(data.mocap_pos[model.body('truck').mocapid[0], :2], (.5152, 0.))
         assert ready_hold > 0
         follow_truck(model, data, arm, viewer, ready_hold)
         np.testing.assert_allclose(arm.tip_in_base(data), (.45, 0., TARGET_Z), atol=.01)
 
     monkeypatch.setattr('sys.argv', ['aloha_sim.py', '--arm', 'right'])
-    monkeypatch.setattr('aloha_sim.drag_viewer', lambda *args: nullcontext(StationaryViewer()))
+    monkeypatch.setattr('aloha_sim.drag_viewer', open_viewer)
     monkeypatch.setattr('aloha_sim.follow_truck', check_startup)
     monkeypatch.setattr('aloha_sim.time.sleep', lambda _: None)
     main()

@@ -18,7 +18,7 @@ ARM_SIDES = ('left', 'right')
 JOINTS = ('waist', 'shoulder', 'elbow', 'forearm_roll', 'wrist_angle', 'wrist_rotate')
 BASE_SEPARATION = 0.9652 # target_once.py map_target()
 TARGET_Z = 0.250 # absolute, in the arm base frame
-REST = (0.0, -1.85, 1.60, 0.0, -1.85, 0.0) # folded rest, just inside the joint limits
+REST = (0.0, -1.165, 1.55, 0.0, -1.85, 0.0) # folded rest on the arm support
 READY = (0.0, -0.96, 1.16, 0.0, -0.3, 0.0) # Menagerie neutral pose
 GRASP = np.array([math.sqrt(0.5), 0.0, math.sqrt(0.5), 0.0]) # w x y z
 MAX_VEL = 2.0
@@ -43,7 +43,9 @@ def build(tracking_side=None, gripper='menagerie'):
         raise SystemExit('Model not found. Run sim/setup.sh first.')
     spec = mujoco.MjSpec.from_file(str(MODEL))
     from camera_d435 import apply_d435_camera
+    from arm_support import add_arm_supports
 
+    add_arm_supports(spec, BASE_SEPARATION)
     apply_d435_camera(spec)
     if gripper == 'v22e4':
         from gripper_v22e4 import apply_v22e4_gripper
@@ -252,6 +254,45 @@ def move(model, data, arm, goal, speed=0.5, settle=3.0, callback=None):
         if callback:
             callback()
     return arm.measured(data)-goal
+
+
+def move_to_ready(model, data, arms, viewer=None, demo_speed=1):
+    """Unfold the selected arms together and wait for their measured READY pose."""
+    goal = np.asarray(READY)
+    begins = {side: data.ctrl[arm.act].copy() for side, arm in arms.items()}
+    # A smooth joint ramp keeps the speed below 0.75 rad/s and starts at rest.
+    duration = max(
+        1.5 * max(np.max(np.abs(goal - begin)) for begin in begins.values()) / 0.75,
+        model.opt.timestep,
+    )
+    started = data.time
+    deadline = started + duration + 5.0
+    steps_per_frame = 8 * demo_speed
+    logger.info('Moving from REST to READY')
+    while data.time < deadline:
+        if viewer is not None and not viewer.is_running():
+            return False
+        frame_started = time.monotonic()
+        for _ in range(steps_per_frame):
+            t = min(1.0, (data.time - started) / duration)
+            progress = t * t * (3.0 - 2.0 * t)
+            for side, arm in arms.items():
+                data.ctrl[arm.act] = begins[side] + (goal - begins[side]) * progress
+            mujoco.mj_step(model, data)
+        if viewer is not None:
+            viewer.sync()
+            time.sleep(max(0.0, 8 * model.opt.timestep - (time.monotonic() - frame_started)))
+        if data.time >= started + duration and all(
+            np.max(np.abs(arm.measured(data) - goal)) <= PARK_POSITION_TOL
+            and np.max(np.abs(data.qvel[arm.dof])) <= PARK_VELOCITY_TOL
+            for arm in arms.values()
+        ):
+            for arm in arms.values():
+                data.ctrl[arm.act] = goal
+            logger.info('READY reached')
+            return True
+    logger.error('Startup timed out before the arms reached READY')
+    return False
 
 
 def outside_workspace(target_xy):
@@ -607,9 +648,16 @@ def follow_grasp(model, data, tracker, viewer, demo_speed=1):
                 last_valid = valid
             return dwell.update(observation if valid else None)
 
+        planned_return = None
+
+        def save_return(path):
+            nonlocal planned_return
+            planned_return = path
+
         result = run_grasp_cycle(
             model, data, arm, select_drop, callback=render_step,
             status=viewer.set_status, target_accepted=viewer.confirm_hand_target,
+            return_planned=save_return,
         )
         active.hold()
         target = None
@@ -622,7 +670,11 @@ def follow_grasp(model, data, tracker, viewer, demo_speed=1):
         # The grasp moved the arm away from its original hover pose. Return to
         # READY before accepting a new pickup, so the coordinator never uses
         # the previous pickup's travel history to recover from the drop pose.
-        return_path = plan_hover(arm, data.ctrl[arm.act], None, ready=True)
+        # Successful drops already have a checked return trajectory. A failed
+        # pickup still needs a return plan from its recovered hover pose.
+        return_path = planned_return
+        if return_path is None:
+            return_path = plan_hover(arm, data.ctrl[arm.act], None, ready=True)
         if return_path is None:
             viewer.set_status('Return to READY failed - object remains locked')
             continue
@@ -678,7 +730,7 @@ def drag_viewer(model, data, grasp_mode=False):
     if not glfw.init():
         raise SystemExit('Could not open a display for the MuJoCo viewer.')
     try:
-        window = glfw.create_window(1100, 750, 'ALOHA | Drag the vial · Arrows orbit', None, None)
+        window = glfw.create_window(1100, 750, 'ALOHA | Drag vial · Arrows orbit · +/- zoom · M measure', None, None)
         if not window:
             raise SystemExit('Could not create the MuJoCo viewer window.')
         glfw.make_context_current(window)
@@ -693,6 +745,8 @@ def drag_viewer(model, data, grasp_mode=False):
         locked = False
         pending = False
         moved = False
+        measuring = False
+        measurement_points = []
         hand = VirtualHand(model, data)
         options.geomgroup[HAND_GEOM_GROUP] = 0
         category = mujoco.mjtCatBit.mjCAT_ALL
@@ -705,6 +759,21 @@ def drag_viewer(model, data, grasp_mode=False):
         def on_button(window, button, action, mods):
             nonlocal grab_height, grab_offset, locked, pending, moved
             if button != glfw.MOUSE_BUTTON_LEFT:
+                return
+
+            if measuring:
+                if action == glfw.PRESS:
+                    x, y, aspect = cursor(*glfw.get_cursor_pos(window))
+                    point = np.empty(3)
+                    ids = [np.empty(1, dtype=np.int32) for _ in range(3)]
+                    body = mujoco.mjv_select(model, data, options, aspect, x, y, scene, point, *ids)
+                    if body >= 0:
+                        if len(measurement_points) == 2:
+                            measurement_points.clear()
+                        # Store points in their body's frame so they follow moving parts.
+                        rotation = data.xmat[body].reshape(3, 3)
+                        local_point = rotation.T @ (point - data.xpos[body])
+                        measurement_points.append((body, local_point))
                 return
 
             if action == glfw.RELEASE:
@@ -744,8 +813,32 @@ def drag_viewer(model, data, grasp_mode=False):
                     place_vial(model, data, xy)
                     moved = True
 
+        def zoom(steps):
+            if grab_height is not None or steps == 0:
+                return
+            distance = np.clip(camera.distance * 0.85 ** steps, 0.08, 5.0)
+            scale = distance / camera.distance
+            # Zoom towards the visible surface under the cursor.
+            x, y, aspect = cursor(*glfw.get_cursor_pos(window))
+            point = np.empty(3)
+            ids = [np.empty(1, dtype=np.int32) for _ in range(3)]
+            body = mujoco.mjv_select(model, data, options, aspect, x, y, scene, point, *ids)
+            if body >= 0:
+                camera.lookat[:] += (point - camera.lookat) * (1.0 - scale)
+            camera.distance = distance
+
+        def on_scroll(window, x_offset, y_offset):
+            zoom(y_offset)
+
         def on_key(window, key, scancode, action, mods):
+            nonlocal measuring
             if action not in (glfw.PRESS, glfw.REPEAT):
+                return
+
+            if key == glfw.KEY_M and action == glfw.PRESS:
+                if grab_height is None:
+                    measuring = not measuring
+                    measurement_points.clear()
                 return
 
             gripper_keys = {
@@ -764,15 +857,27 @@ def drag_viewer(model, data, grasp_mode=False):
             if key == glfw.KEY_ESCAPE:
                 glfw.set_window_should_close(window, True)
             if grab_height is None:
+                if key in (glfw.KEY_EQUAL, glfw.KEY_KP_ADD):
+                    zoom(1.0)
+                elif key in (glfw.KEY_MINUS, glfw.KEY_KP_SUBTRACT):
+                    zoom(-1.0)
+                elif key == glfw.KEY_HOME:
+                    camera.lookat[:] = [BASE_SEPARATION / 2, 0, 0.20]
+                    camera.distance, camera.azimuth, camera.elevation = 1.8, 90, -55
                 camera.azimuth += 5 * ((key == glfw.KEY_RIGHT) - (key == glfw.KEY_LEFT))
                 tilt = 5 * ((key == glfw.KEY_UP) - (key == glfw.KEY_DOWN))
                 camera.elevation = np.clip(camera.elevation + tilt, -89, -25)
 
         glfw.set_mouse_button_callback(window, on_button)
         glfw.set_cursor_pos_callback(window, on_motion)
+        glfw.set_scroll_callback(window, on_scroll)
         glfw.set_key_callback(window, on_key)
 
         class Viewer:
+            def lock_grasp(self):
+                nonlocal locked
+                locked = True
+
             def take_grasp_request(self):
                 nonlocal pending
                 requested = pending
@@ -816,9 +921,51 @@ def drag_viewer(model, data, grasp_mode=False):
                         np.eye(3).ravel(), np.array(color, dtype=np.float32)
                     )
                     scene.ngeom += 1
+                if measuring:
+                    # Convert the selected points back to world coordinates each frame.
+                    points = [
+                        data.xpos[body] + data.xmat[body].reshape(3, 3) @ local_point
+                        for body, local_point in measurement_points
+                    ]
+                    color = np.array([1.0, 0.85, 0.0, 1.0], dtype=np.float32)
+                    for point in points:
+                        if scene.ngeom >= scene.maxgeom:
+                            break
+                        mujoco.mjv_initGeom(
+                            scene.geoms[scene.ngeom], mujoco.mjtGeom.mjGEOM_SPHERE,
+                            np.full(3, 0.003), point, np.eye(3).ravel(), color
+                        )
+                        scene.ngeom += 1
+                    if len(points) == 2 and scene.ngeom < scene.maxgeom:
+                        if np.linalg.norm(points[1] - points[0]) > 1e-9:
+                            geom = scene.geoms[scene.ngeom]
+                            mujoco.mjv_initGeom(
+                                geom, mujoco.mjtGeom.mjGEOM_LINE, np.zeros(3),
+                                np.zeros(3), np.eye(3).ravel(), color
+                            )
+                            mujoco.mjv_connector(
+                                geom, mujoco.mjtGeom.mjGEOM_LINE, 3.0, points[0], points[1]
+                            )
+                            scene.ngeom += 1
                 viewport = mujoco.MjrRect(0, 0, *glfw.get_framebuffer_size(window))
                 if viewport.width and viewport.height:
                     mujoco.mjr_render(viewport, scene, context)
+                    if measuring:
+                        if len(points) < 2:
+                            labels = 'Measurement mode\nSelect a point on the model'
+                            values = f'M to exit\nPoint {len(points) + 1} of 2'
+                        else:
+                            delta = (points[1] - points[0]) * 1000.0
+                            labels = 'Distance\nDelta X\nDelta Y\nDelta Z\nMeasurement mode'
+                            values = (
+                                f'{np.linalg.norm(delta):.2f} mm\n'
+                                f'{delta[0]:+.2f} mm\n{delta[1]:+.2f} mm\n'
+                                f'{delta[2]:+.2f} mm\nClick to measure again | M to exit'
+                            )
+                        mujoco.mjr_overlay(
+                            mujoco.mjtFont.mjFONT_NORMAL, mujoco.mjtGridPos.mjGRID_TOPLEFT,
+                            viewport, labels, values, context
+                        )
                     glfw.swap_buffers(window)
                 glfw.poll_events()
 
@@ -847,10 +994,16 @@ def main():
     coordinated = args.arm == 'coord'
     initial_side = 'left' if coordinated else args.arm
     arm = arms[initial_side]
+    moving_arms = arms if coordinated else {initial_side: arm}
+    for moving_arm in moving_arms.values():
+        moving_arm.set(data, REST)
 
     initial_xy = (BASE_SEPARATION / 2, 0.0) if args.grasp else to_arm(
         initial_side, MAX_FORWARD_X, 0.0)
     place_vial(model, data, initial_xy)
+
+    if args.headless and not move_to_ready(model, data, moving_arms):
+        raise SystemExit('Startup failed: arms did not reach READY.')
 
     if coordinated:
         tracker = CoordinatedTracker(model, data, arms)
@@ -893,6 +1046,15 @@ def main():
         window_context = drag_viewer(model, data, args.grasp)
 
     with window_context as window:
+        if not args.native_viewer:
+            window.lock_grasp()
+            window.set_status('Moving from REST to READY')
+        if not move_to_ready(model, data, moving_arms, window, args.demo_speed):
+            return
+        if not args.native_viewer:
+            window.unlock_grasp()
+            window.set_status('READY | Drag vial · Arrows orbit · +/- zoom · M measure')
+
         if args.grasp:
             if not coordinated:
                 tracker = HoverTracker(model, data, arm)
