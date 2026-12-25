@@ -2,14 +2,17 @@
 
 Object tracking and coordinated manipulation for the Mobile ALOHA platform. The project combines a ROS 2 perception and MoveIt planning pipeline for physical follower-arm tracking with an interactive MuJoCo simulation for developing dual-arm manipulation before hardware deployment.
 
-- [Offline MuJoCo simulation](#offline-mujoco-simulation) — run coordinated tracking and pick-and-place on a desktop without access to the robot.
+- [Offline MuJoCo simulation](#offline-mujoco-simulation) — try coordinated tracking, pick-and-place and [bidirectional tabletop handoffs](#tabletop-handoff-demo) without access to the robot.
+- [Development checklist](#simulation-development-roadmap) — see what works in MuJoCo and what still needs hardware verification.
 - [Physical robot integration](#project-status) — hardware project status, ROS setup, perception, planning and execution instructions.
 
 ## Offline MuJoCo simulation
 
 The simulator in [`sim/`](sim/) approximates the lab's Trossen Robotics Mobile ALOHA setup using the two VX300S follower arms at their measured 0.9652 m base separation, D435i wrist camera models, elevated arm supports and selectable gripper geometry.
 
-It provides an offline environment for developing coordinated motion planning, physical-contact grasping, height-constrained transport, and hand-directed object placement. It runs locally without ROS, camera input or access to the physical robot. The longer-term goal is to use MuJoCo as a dashboard synchronized with real-world perception and arm feedback.
+**Choose a destination once, and the arms coordinate the delivery.** If the carrying arm can reach the virtual hand, it delivers the vial directly. If only the opposite arm can reach it, the arms use the table midpoint to transfer the vial. Both directions have been demonstrated in MuJoCo. Physical verification is pending.
+
+The simulator runs locally without ROS, camera input or access to the physical robot. It models frictional grasping and constant-height transport. The longer-term goal is to use MuJoCo as a dashboard synchronized with real-world perception and arm feedback.
 
 ### Simulation setup
 
@@ -46,12 +49,24 @@ The `--gripper` option accepts `menagerie` (default) or `v22e4`. The V22E4 model
 2. Left-click and drag the vial into the desired pickup position, then release it. The controller selects a reachable arm and locks further vial dragging during manipulation.
 3. The arm moves to the hover pose, opens its fingers, descends, grasps the vial through physical contact and lifts it.
 4. A movable virtual hand appears with a red dot marking its palm center. The arm holds the lifted vial while waiting for a destination.
-5. Drag the hand into the carrying arm's workspace and release it. The target must remain stable for 0.5 seconds of simulation time.
-6. The planner checks horizontal transport, vertical lowering, retreat and a complete return-to-READY trajectory before accepting the destination. It tries an alternative return route if the direct route fails. If the target is rejected, reposition the hand while the arm continues holding the object.
-7. Once accepted, the hand disappears and the red dot remains at the destination. The arm moves horizontally at the lifted height, lowers vertically, opens its fingers and retreats.
-8. After verifying placement and returning to `READY`, the controller unlocks the vial. A new drag and release starts another cycle.
+5. Drag the hand to the final destination and release it. Hold it steady for 0.5 seconds of simulation time. In `--arm coord` mode, either arm's workspace is available. In single-arm mode, the destination must be within the selected arm's reach.
+6. Before each delivery leg, the planner checks horizontal transport, vertical lowering, retreat and a return to `READY`. Once the first leg is accepted, the hand disappears and the red dot stays at the final destination.
+7. The carrying arm transports the vial at a constant height, lowers it vertically, releases it and retreats. For a cross-table delivery, the receiving arm completes the second leg using the saved destination.
+8. After the final placement is verified and the delivering arm returns to `READY`, the controller unlocks the vial. Drag and release it again to start another cycle.
 
 The window title and terminal report the current manipulation stage. A failed placement or unsafe carrying condition stops the cycle and keeps the object locked.
+
+#### Tabletop handoff demo
+
+Run the coordinated V22E4 command above. Drag the vial about 33 cm inward from the left base. After the left arm lifts it, drag the virtual hand about 33 cm inward from the right base and release it. The window title should show **Hold still for a tabletop handoff**. Swap sides to try the reverse direction.
+
+1. The first arm places the vial at world XY `(0.4826, 0.0)` m, releases it and parks at `READY`.
+2. The controller verifies that the vial is upright, stationary, touching the table and within 15 mm of the midpoint. The receiving arm picks it up at its measured position to account for placement error.
+3. The receiver delivers the vial to the red dot. If it cannot plan a clear delivery and return, the hand reappears so you can select another destination within the receiver's reach while it holds the vial.
+
+The planner first checks a direct return to `READY` from above the drop. If that route fails, it tries retracting toward the arm's own base at the retreat height before folding and centering the waist. This avoids sending the receiving arm back to the midpoint after delivery.
+
+The midpoint is 482.6 mm from each base. Only a coordinated transfer can use the 15 mm handoff area beyond the normal 450 mm forward cutoff. The center remains unavailable for user-selected pickups and final destinations.
 
 ### Viewer controls
 
@@ -116,7 +131,10 @@ Press M to measure the support and controller enclosure. The preview holds the m
 ### Headless simulation tests and demos
 
 ```bash
-# Tracking and arm handover demonstrations
+# Tabletop vial handoff in both directions with V22E4 grippers
+sim/.venv/bin/python sim/handoff_demo.py
+
+# Tracking-only demonstrations with arm switching
 sim/.venv/bin/python sim/aloha_sim.py --arm coord --headless
 sim/.venv/bin/python sim/aloha_sim.py --arm coord --gripper v22e4 --headless
 
@@ -132,7 +150,9 @@ sim/.venv/bin/python sim/grasp_demo.py --arm left --pick 0.33 0.0 --drop 0.38 0.
 sim/.venv/bin/python -m pytest sim/test_sim.py -q
 ```
 
-The suite covers joint limits and forward kinematics, coordinate mapping, reach cutoffs, REST-to-READY startup, handover behavior, interrupted motion, stationary hand-target confirmation, and repeatable coordinated pick-and-place.
+The handoff demo runs left-to-right and right-to-left transfers. It checks that each arm returns to `READY`, verifies the vial is upright and stationary on the table, and prints the placement error in millimetres after each leg.
+
+The regression suite covers joint limits and forward kinematics, coordinate mapping, reach cutoffs, REST-to-READY startup, tracking switches, interrupted motion, stationary hand-target confirmation, and repeatable coordinated pick-and-place.
 
 ### Simulation code organization
 
@@ -140,6 +160,7 @@ The suite covers joint limits and forward kinematics, coordinate mapping, reach 
 | --- | --- |
 | [aloha_sim.py](sim/aloha_sim.py) | Model setup, arm kinematics, startup, hover trajectories, coordination and interactive viewer |
 | [grasp_demo.py](sim/grasp_demo.py) | Cartesian approach, physical-contact grasp, lift, transport, placement and return-path validation |
+| [handoff_demo.py](sim/handoff_demo.py) | Scripted tabletop handoffs in both directions with placement and parking checks |
 | [hand_target.py](sim/hand_target.py) | Virtual hand geometry, timestamped XY observations and stationary-target confirmation |
 | [gripper_v22e4.py](sim/gripper_v22e4.py) | URDF-based approximation of the lab's V22E4 gripper |
 | [camera_d435.py](sim/camera_d435.py) | Wrist camera geometry and approximated mounts |
@@ -149,13 +170,21 @@ The suite covers joint limits and forward kinematics, coordinate mapping, reach 
 
 ### Simulation development roadmap
 
-**Phase 1 — Offline simulation.** Refine grasp reliability, workspace handling, coordinated motion, collision clearance and the interactive pick-and-place sequence.
+**Phase 1 — Offline simulation**
 
-- [ ] Finalize the V22E4 gripper once the remaining jaw CAD is available and validate its grasp geometry.
-- [x] ~~Integrate elevated arm supports, adjust REST and implement the startup transition.~~ Physical printing and fit verification are pending.
-- [ ] Implement long-range coordinated manipulation, including a shared reachable placement zone and an inter-arm handshake so the second arm can complete delivery when the first cannot reach the final target.
+- [x] ~~Integrate the elevated arm supports, adjust `REST` and automate the transition to `READY`.~~
+- [x] ~~Implement bidirectional tabletop handoffs with a shared placement zone, pickup verification and a return to `READY` on the receiving arm's side.~~ **Verified in simulation only.**
+- [ ] Obtain the remaining V22E4 jaw CAD, replace the provisional geometry and retest grasping and handoffs with both arms.
 
-**Phase 2 — Physical Mobile ALOHA integration.** The platform has two follower arms, two leader arms, a high-mounted RealSense D435i camera (`cam_high`) and two D435i wrist cameras. The high camera will provide object and hand detections, with calibrated coordinates passed to the manipulation logic. The wrist cameras may support future grasp refinement. The goal is to display real joint feedback and perception data in MuJoCo while delivering validated motion commands to the physical follower arms.
+**Phase 2 — Physical Mobile ALOHA integration, starting January 4**
+
+The platform has two follower arms, two leader arms, an overhead RealSense D435i camera (`cam_high`) and two D435i wrist cameras. The overhead camera will provide object and hand detections. The wrist cameras may support future grasp refinement.
+
+- [ ] Print and fit the supports. Check clearance around the Interbotix controller boxes and verify how both arms sit in `REST`.
+- [ ] Remount `cam_high` with its optical axis perpendicular to the tabletop, then redo the extrinsic calibration between the camera and the left arm's base.
+- [ ] Validate each arm independently. Resolve the left shoulder reference issue, measure right-arm accuracy over repeated moves, and verify gripper opening and grasp behavior.
+- [ ] Verify the tabletop handoff on hardware in both directions. Check midpoint reach and clearance, upright placement, the first arm parking before the receiver approaches, and the receiver's return to `READY`.
+- [ ] Connect overhead object and hand detections to the manipulation controller through ROS. Display calibrated targets and physical joint feedback in MuJoCo.
 
 The existing manipulation code separates target selection and motion execution. Hardware integration will require calibrated camera transforms, actual gripper geometry and actuator parameters, ROS integration, and physical trajectory and collision-clearance validation.
 
@@ -490,3 +519,4 @@ Robotics & Explainable AI Lab
 * Anthony Martinez
 * Nathan Chen
 * Kamren James
+* Edmond Agopian

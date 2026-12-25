@@ -27,6 +27,8 @@ JOINT_MARGIN = 0.05
 REACH_MIN = 0.15
 REACH_MAX = 0.50
 MAX_FORWARD_X = 0.450
+HANDOFF_XY = (BASE_SEPARATION / 2, 0.0)
+HANDOFF_RADIUS = 0.015
 TRACK_DEADBAND = 0.002
 WAYPOINT_SPACING = 0.01
 HOVER_MARGIN = 0.005
@@ -294,15 +296,29 @@ def move_to_ready(model, data, arms, viewer=None, demo_speed=1):
     logger.error('Startup timed out before the arms reached READY')
     return False
 
-
-def outside_workspace(target_xy):
+def outside_workspace(target_xy, handoff=False):
     x, y = target_xy
-    if x > MAX_FORWARD_X + 1e-12:
-        return 'past the 0.450 m forward cutoff'
     if not REACH_MIN <= math.hypot(x, y) <= REACH_MAX:
         return 'outside the radial workspace'
+    if handoff:
+        if math.dist(target_xy, HANDOFF_XY) > HANDOFF_RADIUS:
+            return 'outside the handoff area'
+    elif x > MAX_FORWARD_X + 1e-12:
+        return 'past the 0.450 m forward cutoff'
     return None
 
+
+def drop_route(carrying_side, world_xy, *, coordinated):
+    """Return the sequence of (arm, world XY) placements for a hand target."""
+    if outside_workspace(to_arm(carrying_side, *world_xy)) is None:
+        return [(carrying_side, tuple(world_xy))]
+
+    if coordinated:
+        other = 'right' if carrying_side == 'left' else 'left'
+        if outside_workspace(to_arm(other, *world_xy)) is None:
+            return [(carrying_side, HANDOFF_XY), (other, tuple(world_xy))]
+
+    return []
 
 def plan_hover(arm, command, target_xy, *, ready=False):
     """Sample a level Cartesian traverse followed by a vertical approach."""
@@ -625,12 +641,17 @@ def follow_grasp(model, data, tracker, viewer, demo_speed=1):
         dwell.reset()
         last_poll = -np.inf
         hand_shown = False
-        last_valid = None
+        last_route_length = None
+        route = []
 
         def select_drop():
-            nonlocal last_poll, hand_shown, last_valid
+            nonlocal last_poll, hand_shown, last_route_length, route
             if not hand_shown:
                 viewer.show_hand()
+                if leg == 1:
+                    viewer.set_status(f'No clear delivery path - move the hand within {arm.side} reach')
+                elif coordinated:
+                    viewer.set_status('Drag the hand to the final destination, then release')
                 hand_shown = True
             # Use the same timestamp/XY contract as a future perception source.
             if data.time - last_poll < 0.03:
@@ -638,15 +659,55 @@ def follow_grasp(model, data, tracker, viewer, demo_speed=1):
             last_poll = data.time
             observation = viewer.hand_observation()
             if observation is None:
-                last_valid = None
+                last_route_length = None
                 return dwell.update(None)
             _, xy = observation
-            valid = outside_workspace(to_arm(arm.side, *xy)) is None
-            if valid != last_valid:
-                viewer.set_status('Hold hand still for 1.5 seconds' if valid
-                                  else 'Hand outside reach - drag it closer to the carrying arm')
-                last_valid = valid
-            return dwell.update(observation if valid else None)
+            candidate = drop_route(arm.side, xy, coordinated=coordinated and leg == 0)
+            if len(candidate) != last_route_length:
+                if not candidate:
+                    viewer.set_status('Outside reach - move the hand')
+                elif len(candidate) == 2:
+                    viewer.set_status('Hold still for a tabletop handoff')
+                else:
+                    viewer.set_status('Hold still for direct delivery')
+                last_route_length = len(candidate)
+
+            confirmed = dwell.update(observation if candidate else None)
+            if confirmed is None:
+                return None
+            route = candidate
+            return route[0][1]
+
+        def follow_path(controller, path):
+            moving = controller.arm
+            controller.set_path(path)
+            deadline = data.time + 25.0
+            while data.time < deadline:
+                controller.step()
+                render_step()
+                if (controller.distance >= controller.distances[-1]
+                        and np.max(np.abs(moving.measured(data) - path[-1])) < PARK_POSITION_TOL
+                        and np.max(np.abs(data.qvel[moving.dof])) < PARK_VELOCITY_TOL):
+                    controller.hold()
+                    mujoco.mj_forward(model, data)
+                    return True
+            controller.hold()
+            return False
+
+        def confirm_destination(_):
+            # The red marker always shows the user's final destination.
+            viewer.confirm_hand_target(np.asarray(route[-1][1]))
+
+        destination_sent = False
+
+        def saved_destination():
+            nonlocal destination_sent
+            # A second request means the receiver rejected the saved drop.
+            # Keep holding the vial while the user selects a new destination.
+            if destination_sent:
+                return select_drop()
+            destination_sent = True
+            return route[1][1]
 
         planned_return = None
 
@@ -654,56 +715,65 @@ def follow_grasp(model, data, tracker, viewer, demo_speed=1):
             nonlocal planned_return
             planned_return = path
 
-        result = run_grasp_cycle(
-            model, data, arm, select_drop, callback=render_step,
-            status=viewer.set_status, target_accepted=viewer.confirm_hand_target,
-            return_planned=save_return,
-        )
-        active.hold()
         target = None
-        viewer.clear_hand()
-
-        if result is GraspResult.FAULT or not vial_on_table(model, data):
-            viewer.set_status('Cycle stopped - object remains locked; restart the sim')
-            continue
-
-        # The grasp moved the arm away from its original hover pose. Return to
-        # READY before accepting a new pickup, so the coordinator never uses
-        # the previous pickup's travel history to recover from the drop pose.
-        # Successful drops already have a checked return trajectory. A failed
-        # pickup still needs a return plan from its recovered hover pose.
-        return_path = planned_return
-        if return_path is None:
-            return_path = plan_hover(arm, data.ctrl[arm.act], None, ready=True)
-        if return_path is None:
-            viewer.set_status('Return to READY failed - object remains locked')
-            continue
-
-        viewer.set_status('Returning to READY')
-        active.set_path(return_path)
-        deadline = data.time + 25.0
-        while data.time < deadline:
-            active.step()
-            render_step()
-            if (active.distance >= active.distances[-1]
-                    and np.max(np.abs(arm.measured(data) - READY)) < PARK_POSITION_TOL
-                    and np.max(np.abs(data.qvel[arm.dof])) < PARK_VELOCITY_TOL):
+        vial = model.body('vial').id
+        for leg in range(2):
+            arm = active.arm
+            planned_return = None
+            try:
+                result = run_grasp_cycle(
+                    model, data, arm, select_drop if leg == 0 else saved_destination,
+                    callback=render_step, status=viewer.set_status,
+                    target_accepted=confirm_destination,
+                    return_planned=save_return, handoff_drop=coordinated and leg == 0,
+                )
+            except RuntimeError as error:
+                viewer.set_status(f'{error} - object locked, restart the sim')
                 break
-        else:
+
             active.hold()
-            viewer.set_status('Return to READY timed out - object remains locked')
-            continue
+            if result is GraspResult.FAULT or not vial_on_table(model, data):
+                viewer.set_status('Cycle stopped - object remains locked; restart the sim')
+                break
 
-        active.hold()
-        if coordinated:
-            tracker.active = tracker.extended = None
-            tracker.traveled.clear()
-            tracker.reachable_since.clear()
+            # A failed pickup needs a return from its recovered hover pose.
+            if planned_return is None:
+                planned_return = plan_hover(arm, data.ctrl[arm.act], None, ready=True)
+            viewer.set_status(f'{arm.side} returning to READY')
+            if planned_return is None or not follow_path(active, planned_return):
+                viewer.set_status('Return to READY failed - object remains locked')
+                break
 
-        viewer.unlock_grasp()
-        message = ('Placement complete - drag the vial again'
-                   if result is GraspResult.PLACED else 'Pickup failed - choose another location')
-        viewer.set_status(message)
+            if coordinated:
+                tracker.active = tracker.extended = None
+                tracker.traveled.clear()
+                tracker.reachable_since.clear()
+
+            if result is GraspResult.RETRY or leg == 1 or len(route) == 1:
+                viewer.clear_hand()
+                viewer.unlock_grasp()
+                viewer.set_status('Placement complete - drag the vial again'
+                                  if result is GraspResult.PLACED else 'Pickup failed - move the vial')
+                break
+
+            # Only start the receiver once the first arm has parked. Use the
+            # measured vial position to account for placement error.
+            side = route[1][0]
+            pickup = to_arm(side, *data.xpos[vial, :2])
+            if (not vial_on_table(model, data) or data.xmat[vial, 8] < 0.99
+                    or outside_workspace(pickup, handoff=True) is not None):
+                viewer.set_status('Handoff check failed - object locked, restart the sim')
+                break
+
+            active = tracker.trackers[side]
+            receiver = active.arm
+            approach = plan_hover(receiver, data.ctrl[receiver.act], pickup)
+            viewer.set_status(f'{side} arm approaching the handoff')
+            if approach is None or not follow_path(active, approach):
+                viewer.set_status('Handoff approach failed - object locked, restart the sim')
+                break
+            hand_shown = False
+            dwell.reset()
 
 
 def cursor_on_plane(scene, x, y, aspect, height):

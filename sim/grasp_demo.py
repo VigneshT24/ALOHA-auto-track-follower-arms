@@ -6,7 +6,7 @@ from enum import Enum
 import mujoco
 import numpy as np
 
-from aloha_sim import (build, move, outside_workspace, place_vial, plan_hover,
+from aloha_sim import (HANDOFF_XY, REACH_MIN, build, move, outside_workspace, place_vial, plan_hover,
                        start, to_arm)
 
 logger = logging.getLogger(__name__)
@@ -95,9 +95,8 @@ def carrying_path_clear(model, data, arm, path, *, allow_table_contact=False,
     return True
 
 
-def plan_return_after_drop(model, data, arm, retreat_path, retreat, pickup_hover,
-                           quat, released_position):
-    """Plan a direct return, or retrace towards the pickup at the retreat height."""
+def plan_return_after_drop(model, data, arm, retreat_path, retreat, quat, released_position):
+    """Return directly, or retract radially at retreat height before folding."""
     def clear(path):
         return path is not None and carrying_path_clear(
             model, data, arm, path, allow_table_contact=True,
@@ -110,9 +109,13 @@ def plan_return_after_drop(model, data, arm, retreat_path, retreat, pickup_hover
     if clear(direct):
         return direct
 
-    # Keep the gripper pointing down while moving back towards the pickup.
-    # The vial has already been placed, so only the empty arm travels back.
-    waypoint = np.array([*pickup_hover[:2], retreat[2]])
+    # Stay on the drop's bearing in this arm's base frame. Shortening the
+    # reach before folding avoids sending the receiver back to the handoff.
+    radius = np.linalg.norm(retreat[:2])
+    if radius <= REACH_MIN:
+        return None
+    waypoint = retreat.copy()
+    waypoint[:2] *= (radius + REACH_MIN) / (2.0 * radius)
     retract = plan_cartesian(arm, retreat, waypoint, retreat_path[-1], quat)
     if retract is not None:
         finish = plan_hover(arm, retract[-1], None, ready=True)
@@ -136,8 +139,7 @@ def vial_on_table(model, data):
     return contact and stationary
 
 
-def run_grasp_cycle(model, data, arm, drop_target, callback=None, status=None,
-                    target_accepted=None, return_planned=None):
+def run_grasp_cycle(model, data, arm, drop_target, callback=None, status=None, target_accepted=None, return_planned=None, handoff_drop=False):
     """Execute one cycle from hover; drop_target supplies confirmed world XY.
 
     Returning None from drop_target keeps the arm stationary with its fingers
@@ -239,10 +241,13 @@ def run_grasp_cycle(model, data, arm, drop_target, callback=None, status=None,
         if xy.shape != (2,) or not np.isfinite(xy).all():
             continue
         center = data.geom_xpos[table.id, :2]
-        if (outside_workspace(to_arm(arm.side, *xy)) is not None
+        local_xy = to_arm(arm.side, *xy)
+        use_handoff = handoff_drop and np.array_equal(xy, HANDOFF_XY)
+        if (outside_workspace(local_xy, handoff=use_handoff) is not None
                 or np.any(np.abs(xy - center) > table.size[:2] - 0.03)):
             report('Drop target outside this arm’s workspace. Move your hand.')
             continue
+
 
         # Translate the held object's measured XY at the current gripper height.
         current = arm.tip_in_base(data)
@@ -267,7 +272,7 @@ def run_grasp_cycle(model, data, arm, drop_target, callback=None, status=None,
             report('Drop trajectory would contact the table or other arm. Choose another location.')
             continue
         return_path = plan_return_after_drop(
-            model, data, arm, retreat_path, retreat, current, quat,
+            model, data, arm, retreat_path, retreat, quat,
             [*xy, initial_height],
         )
         if return_path is None:
