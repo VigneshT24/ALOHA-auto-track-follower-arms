@@ -274,6 +274,26 @@ def test_virtual_hand_only_confirms_after_being_moved_and_released():
     assert hand.marker is None
 
 
+def test_v22e4_uses_cad_jaws_on_both_arms():
+    model, _ = build('coord', 'v22e4')
+    for side in ('left', 'right'):
+        for finger in ('left', 'right'):
+            jaw = model.geom(f'{side}/{finger}_jaw_cad')
+            assert jaw.type[0] == mujoco.mjtGeom.mjGEOM_MESH
+            assert model.mesh(jaw.dataid[0]).name == f'v22e4_{finger}_jaw'
+
+
+@pytest.mark.parametrize('first, second', [('left', 'right'), ('right', 'left')])
+def test_v22e4_tabletop_handoff(first, second):
+    from grasp_demo import PLACEMENT_TOLERANCE
+    from handoff_demo import transfer
+
+    errors = transfer(first, second)
+    assert list(errors) == [first, second]
+    for side, error in errors.items():
+        assert 0.0 <= error <= PLACEMENT_TOLERANCE, f'{side} placement error: {error * 1000:.1f} mm'
+
+
 def test_grasp_mode_picks_holds_transports_and_places_both_arms(monkeypatch):
     from aloha_sim import follow_grasp, place_vial
 

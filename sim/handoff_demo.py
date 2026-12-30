@@ -25,6 +25,7 @@ def follow(tracker, path):
 
 
 def transfer(first, second):
+    """Run a complete tabletop transfer and return each arm's XY error in metres."""
     model, data = build('coord', 'v22e4')
     arms = start(model, data, pose=REST)
     place_vial(model, data, to_arm(first, 0.33, 0.0))
@@ -34,6 +35,7 @@ def transfer(first, second):
 
     vial = model.body('vial').id
     destination = to_arm(second, 0.33, 0.10)
+    errors = {}
 
     for side, goal in ((first, HANDOFF_XY), (second, destination)):
         arm = arms[side]
@@ -70,7 +72,10 @@ def transfer(first, second):
             raise RuntimeError('Vial is moving, tilted or off the table')
 
         error = np.linalg.norm(data.xpos[vial, :2] - goal)
+        errors[side] = error
         print(f'{side} back at READY, placement error {error * 1000:.1f} mm')
+
+    return errors
 
 
 if __name__ == '__main__':

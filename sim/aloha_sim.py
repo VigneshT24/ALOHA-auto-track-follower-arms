@@ -17,7 +17,8 @@ MODEL = Path(__file__).parent/'third_party/mujoco_menagerie/aloha/aloha.xml'
 ARM_SIDES = ('left', 'right')
 JOINTS = ('waist', 'shoulder', 'elbow', 'forearm_roll', 'wrist_angle', 'wrist_rotate')
 BASE_SEPARATION = 0.9652 # target_once.py map_target()
-TARGET_Z = 0.250 # absolute, in the arm base frame
+EXTRA_TRAVEL_CLEARANCE = 0.010  # Temporary 10 mm margin for simulation
+TARGET_Z = 0.250 + EXTRA_TRAVEL_CLEARANCE
 REST = (0.0, -1.165, 1.55, 0.0, -1.85, 0.0) # folded rest on the arm support
 READY = (0.0, -0.96, 1.16, 0.0, -0.3, 0.0) # Menagerie neutral pose
 GRASP = np.array([math.sqrt(0.5), 0.0, math.sqrt(0.5), 0.0]) # w x y z
@@ -38,6 +39,10 @@ PARK_POSITION_TOL = 0.02
 PARK_VELOCITY_TOL = 0.08
 PARK_SETTLE_NOTICE = 0.75
 DOWN = np.array([0.0, 0.0, -1.0])
+V22E4_CALIBRATION = {
+    'left':  {'tcp_offset': [0.1986, 0.0, 0.0], 'closing_position': 0.016},
+    'right': {'tcp_offset': [0.1986, 0.0, 0.0], 'closing_position': 0.016},
+}
 
 
 def build(tracking_side=None, gripper='menagerie'):
@@ -52,19 +57,22 @@ def build(tracking_side=None, gripper='menagerie'):
     if gripper == 'v22e4':
         from gripper_v22e4 import apply_v22e4_gripper
         apply_v22e4_gripper(spec)
-        tcp_offset = [0.1986, 0.0, 0.0]
-        closing_position = 0.016
-    else:
-        tcp_offset = [0.144, 0.0, -0.0035]
-        closing_position = 0.018
     for side in ARM_SIDES:
+        if gripper == 'v22e4':
+            settings = V22E4_CALIBRATION[side]
+            tcp_offset = settings['tcp_offset']
+            closing_position = settings['closing_position']
+        else:
+            tcp_offset = [0.144, 0.0, -0.0035]
+            closing_position = 0.018
+
         spec.body(f'{side}/gripper_link').add_site(
             name=f'{side}/grasp_tcp',
             pos=tcp_offset,
             size=[0.004],
-            group=5
+            group=5,
         )
-    spec.add_numeric(name='grasp_closing_position', data=[closing_position])
+        spec.add_numeric(name=f'{side}/grasp_closing_position', data=[closing_position])
     for side, x in (('left', 0.0), ('right', BASE_SEPARATION)):
         spec.body(f'{side}/base_link').pos = [x, 0.0, 0.02]
     world = spec.worldbody
@@ -163,7 +171,7 @@ class Arm:
         self.base = model.body(f'{side}/base_link').id
         self.tip = model.body(f'{side}/gripper_link').id
         self.tcp_offset = model.site(f'{side}/grasp_tcp').pos.copy()
-        self.grasp_closing_position = float(model.numeric('grasp_closing_position').data[0])
+        self.grasp_closing_position = float(model.numeric(f'{side}/grasp_closing_position').data[0])
         self.ik_data = mujoco.MjData(model)
 
     def set(self, data, q):

@@ -6,14 +6,16 @@ from enum import Enum
 import mujoco
 import numpy as np
 
-from aloha_sim import (HANDOFF_XY, REACH_MIN, build, move, outside_workspace, place_vial, plan_hover,
+from aloha_sim import (EXTRA_TRAVEL_CLEARANCE, HANDOFF_XY, REACH_MIN, build, move, outside_workspace, place_vial, plan_hover,
                        start, to_arm)
 
 logger = logging.getLogger(__name__)
 
 # Estimated center of the gripping surfaces in the Menagerie gripper frame.
 # TCP_OFFSET = np.array([0.144, 0.0, -0.0035])
-LIFT_HEIGHT = 0.06
+VIAL_GRASP_Z_OFFSET = 0.005
+CARTESIAN_WAYPOINT_SPACING = 0.005
+LIFT_HEIGHT = 0.060 + EXTRA_TRAVEL_CLEARANCE
 # GRASP_CLOSING_POSITION = 0.018
 MIN_PICKUP_HEIGHT = 0.04
 HEIGHT_TOLERANCE = 0.006
@@ -29,7 +31,8 @@ class GraspResult(Enum):
 
 def plan_cartesian(arm, start_pos, end_pos, seed, quat):
     """Solve the full Cartesian segment before commanding any of its waypoints."""
-    intervals = max(1, int(np.ceil(np.linalg.norm(end_pos - start_pos) / 0.005)))
+    distance = np.linalg.norm(end_pos - start_pos)
+    intervals = max(1, int(np.ceil(distance / CARTESIAN_WAYPOINT_SPACING)))
     path = [seed]
     for position in np.linspace(start_pos, end_pos, intervals + 1)[1:]:
         q = arm.solve(position, path[-1], quat)
@@ -200,7 +203,7 @@ def run_grasp_cycle(model, data, arm, drop_target, callback=None, status=None, t
     initial_height = float(data.xpos[vial, 2])
     hover = arm.tip_in_base(data)
     target = base_rotation.T @ (data.xpos[vial] - data.xpos[arm.base])
-    target[2] += 0.005
+    target[2] += VIAL_GRASP_Z_OFFSET
     # grasp_position = target - rotation @ TCP_OFFSET
     grasp_position = target - rotation @ arm.tcp_offset
     lift_position = grasp_position + np.array([0.0, 0.0, LIFT_HEIGHT])

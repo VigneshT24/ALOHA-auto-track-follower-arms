@@ -24,10 +24,12 @@ sim/setup.sh
 
 The setup script creates a Python virtual environment, installs dependencies, downloads the pinned [MuJoCo Menagerie ALOHA model](https://github.com/google-deepmind/mujoco_menagerie/tree/main/aloha) (BSD-3-Clause), and runs the simulation regression tests. Python 3.10 is supported, with MuJoCo pinned to 3.17.0. Interactive runs require a working graphical display.
 
+The regression suite loads the 12 V22E4 STL files in [`sim/assets/v22e4/`](sim/assets/v22e4/). Include this directory when copying the simulator to another machine.
+
 ### Coordinated pick-and-place
 
 ```bash
-# Coordinated manipulation with the lab's approximate V22E4 gripper
+# Coordinated manipulation with the lab's CAD-based V22E4 gripper
 sim/.venv/bin/python sim/aloha_sim.py --arm coord --grasp --gripper v22e4
 
 # Coordinated manipulation with the original Menagerie gripper
@@ -41,7 +43,7 @@ sim/.venv/bin/python sim/aloha_sim.py --arm right --grasp --gripper v22e4
 sim/.venv/bin/python sim/aloha_sim.py --arm coord --grasp --gripper v22e4 --demo-speed 3
 ```
 
-The `--gripper` option accepts `menagerie` (default) or `v22e4`. The V22E4 model uses provisional jaw geometry derived from the supplied URDF. The `--demo-speed` option accepts 1, 2 or 3 and increases the simulation steps per rendered frame during startup and grasp cycles. Use 1 for normal operation.
+The `--gripper` option accepts `menagerie` (default) or `v22e4`. The V22E4 model uses CAD meshes for the servo, rails, jaws, fingers and tips on both arms. The `--demo-speed` option accepts 1, 2 or 3 and increases the simulation steps per rendered frame during startup and grasp cycles. Use 1 for normal operation.
 
 #### Interaction sequence
 
@@ -148,11 +150,14 @@ sim/.venv/bin/python sim/grasp_demo.py --arm left --pick 0.33 0.0 --drop 0.38 0.
 
 # Regression suite
 sim/.venv/bin/python -m pytest sim/test_sim.py -q
+
+# Only the V22E4 CAD and handoff checks, with placement errors printed
+sim/.venv/bin/python -m pytest sim/test_sim.py -q -k v22e4 -s
 ```
 
 The handoff demo runs left-to-right and right-to-left transfers. It checks that each arm returns to `READY`, verifies the vial is upright and stationary on the table, and prints the placement error in millimetres after each leg.
 
-The regression suite covers joint limits and forward kinematics, coordinate mapping, reach cutoffs, REST-to-READY startup, tracking switches, interrupted motion, stationary hand-target confirmation, and repeatable coordinated pick-and-place.
+The regression suite checks that both arms use the V22E4 CAD jaws and runs the same scripted transfer in each direction. It checks the midpoint and final placement against a 15 mm XY tolerance after the arm parks. Other tests cover joint limits and forward kinematics, coordinate mapping, reach cutoffs, REST-to-READY startup, tracking switches, interrupted motion, stationary hand-target confirmation, and repeatable coordinated pick-and-place.
 
 ### Simulation code organization
 
@@ -162,7 +167,7 @@ The regression suite covers joint limits and forward kinematics, coordinate mapp
 | [grasp_demo.py](sim/grasp_demo.py) | Cartesian approach, physical-contact grasp, lift, transport, placement and return-path validation |
 | [handoff_demo.py](sim/handoff_demo.py) | Scripted tabletop handoffs in both directions with placement and parking checks |
 | [hand_target.py](sim/hand_target.py) | Virtual hand geometry, timestamped XY observations and stationary-target confirmation |
-| [gripper_v22e4.py](sim/gripper_v22e4.py) | URDF-based approximation of the lab's V22E4 gripper |
+| [gripper_v22e4.py](sim/gripper_v22e4.py) | V22E4 CAD meshes, collision geometry and URDF-based jaw dynamics |
 | [camera_d435.py](sim/camera_d435.py) | Wrist camera geometry and approximated mounts |
 | [arm_support.py](sim/arm_support.py) | Elevated support geometry and positioning |
 | [assets/](sim/assets/) | Local CAD-derived meshes |
@@ -170,29 +175,39 @@ The regression suite covers joint limits and forward kinematics, coordinate mapp
 
 ### Simulation development roadmap
 
-**Phase 1 — Offline simulation**
+**Phase 1 — Offline simulation complete**
 
 - [x] ~~Integrate the elevated arm supports, adjust `REST` and automate the transition to `READY`.~~
-- [x] ~~Implement bidirectional tabletop handoffs with a shared placement zone, pickup verification and a return to `READY` on the receiving arm's side.~~ **Verified in simulation only.**
-- [ ] Obtain the remaining V22E4 jaw CAD, replace the provisional geometry and retest grasping and handoffs with both arms.
+- [x] ~~Select a reachable arm, grasp the vial and deliver it to a virtual hand target.~~
+- [x] ~~Implement tabletop handoffs in both directions. Verify the vial at the midpoint, park the first arm before the receiver approaches, and return the receiver to `READY` on its own side.~~
+- [x] ~~Replace the provisional V22E4 jaw geometry with CAD meshes and add both handoff directions to the regression suite.~~
 
-**Phase 2 — Physical Mobile ALOHA integration, starting January 4**
+**Phase 2 — Physical Mobile ALOHA integration**
 
 The platform has two follower arms, two leader arms, an overhead RealSense D435i camera (`cam_high`) and two D435i wrist cameras. The overhead camera will provide object and hand detections. The wrist cameras may support future grasp refinement.
 
-- [ ] Print and fit the supports. Check clearance around the Interbotix controller boxes and verify how both arms sit in `REST`.
+#### First lab visit after January 4, 2027
+
+- [ ] Print one elevated support and check its fit around the Interbotix controller box before printing the second. Verify how both arms sit in `REST`.
 - [ ] Remount `cam_high` with its optical axis perpendicular to the tabletop, then redo the extrinsic calibration between the camera and the left arm's base.
-- [ ] Validate each arm independently. Resolve the left shoulder reference issue, measure right-arm accuracy over repeated moves, and verify gripper opening and grasp behavior.
+- [ ] Measure both grippers from the same mounting reference to the grasp center and lowest fingertip. Verify jaw opening, vial overhang and the conversion from motor angle to actual jaw gap.
+
+#### Hardware validation and integration
+
+- [ ] Validate each arm independently. Resolve the left shoulder reference issue, measure right-arm accuracy over repeated moves, and verify startup, return to rest and detector shutdown.
+- [ ] Calibrate each arm's grasp point and closing command. Test pickup, lift, transport and upright placement with each arm at the midpoint.
 - [ ] Verify the tabletop handoff on hardware in both directions. Check midpoint reach and clearance, upright placement, the first arm parking before the receiver approaches, and the receiver's return to `READY`.
 - [ ] Connect overhead object and hand detections to the manipulation controller through ROS. Display calibrated targets and physical joint feedback in MuJoCo.
+- [ ] Test repeated camera-guided deliveries, including direct placement, handoffs and recovery from rejected targets.
 
-The existing manipulation code separates target selection and motion execution. Hardware integration will require calibrated camera transforms, actual gripper geometry and actuator parameters, ROS integration, and physical trajectory and collision-clearance validation.
+The existing manipulation code separates target selection and motion execution. Use the physical tests to refine the simulation's contact friction and actuator response, then rerun the grasp and handoff checks.
 
 ### Current simulation model limits
 
 - The vial has a 30 mm body diameter, 45 mm height and 40 g simulated mass. It is grasped by frictional contact. Mouse repositioning sets its initial pose directly, and the virtual hand is a non-colliding XY destination target.
 - Transport uses constant-height Cartesian waypoints, sampled collision checks, and a 6 mm height-loss tolerance. Return paths are screened against the table, other arm and placed vial. Continuous collision planning and experimental hardware validation remain future work.
-- The selectable V22E4 gripper uses approximate jaw geometry, URDF mass and inertia, and estimated grasp parameters. The actual CAD, contact friction and actuator behavior still need validation.
+- The V22E4 model uses CAD-derived geometry and URDF jaw mass and inertia. Both arms currently use a provisional 198.6 mm grasp offset and a 16 mm simulated finger travel target. The rigid finger model approximates the flexible printed fingers.
+- The extra 10 mm of hover and lift clearance is a temporary simulation setting. Physical clearance depends on the mounted grippers, the held vial and the measured tabletop height.
 - The D435i camera enclosures and mounts approximate the physical hardware. Camera perception and calibration are outside the current simulation.
 - The elevated supports are visual-only meshes. Their printed fit, load-bearing behavior and physical contact with the arms remain unverified.
 - The simulated shoulder uses a single actuator and does not reproduce the physical joint-reference and dual-motor issues described in the hardware status section below.
