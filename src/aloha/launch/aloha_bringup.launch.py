@@ -70,7 +70,7 @@ def launch_setup(context, *args, **kwargs):
             'motor_configs': PathJoinSubstitution([
                 FindPackageShare('interbotix_xsarm_control'),
                 'config',
-                f'{robot_model_leader_launch_arg.perform(context)}.yaml',
+                f'{robot_model_leader_launch_arg.perform(context)}_left.yaml',
             ]),
             'use_rviz': 'false',
             'robot_description': robot_description_leader_left_launch_arg,

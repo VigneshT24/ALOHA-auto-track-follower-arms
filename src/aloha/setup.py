@@ -17,6 +17,7 @@ setup(
         (os.path.join('share', package_name, 'launch'), glob(os.path.join('launch/*.launch.py'))),
         (os.path.join('share', package_name, 'config'), glob('config/*.yaml')),
         ('share/' + package_name, ['package.xml']),
+        (os.path.join('lib', package_name), glob('scripts/*.py')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
